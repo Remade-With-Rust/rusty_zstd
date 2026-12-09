@@ -1,0 +1,42 @@
+# House compat shim (rusty_zstd). NOT PUBLISHED.
+#
+# A package named `zstd` at upstream's version, so that a crate depending on
+# `zstd ^0.13` (parquet, arrow-ipc) can be redirected to rusty_zstd with one
+# `[patch.crates-io]` line, and `zstd-safe` / `zstd-sys` (C) drop out of the
+# graph. Cargo's patch matches on package name AND the dependent's version
+# requirement, so patching to `rusty_zstd 0.5.x` directly is silently ignored.
+# Same pattern as rusty_zlib's `compat/zlib-rs`. See this folder's README.md.
+[package]
+name = "zstd"
+version = "0.13.3" # must satisfy `^0.13`; upstream's line, never ours to publish
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Compat shim: rusty_zstd under the `zstd` 0.13 API, for [patch.crates-io]"
+publish = false
+
+# Every upstream feature resolves, so a dependent's `features = [...]` list
+# never fails. None of them selects anything: there is no C library to tune.
+[features]
+default = ["legacy", "arrays", "zdict_builder"]
+legacy = ["rusty_zstd/legacy"]
+arrays = []
+zdict_builder = []
+experimental = []
+zstdmt = []
+wasm = []
+thin = []
+pkg-config = []
+fat-lto = []
+thin-lto = []
+no_asm = []
+debug = []
+bindgen = []
+doc-cfg = []
+
+[dependencies]
+rusty_zstd = { version = "0.5.1", path = "../../crates/rusty_zstd" }
+
+[lints]
+workspace = true

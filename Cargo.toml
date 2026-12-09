@@ -5,6 +5,7 @@ members = [
     "crates/rusty_zstd-cli",
     "crates/rusty_zstd-bench",
     "crates/rzstd-alloc",
+    "compat/zstd",
 ]
 
 # The on-board proof (bare-metal/esp32s3) is a firmware crate for Xtensa: it
