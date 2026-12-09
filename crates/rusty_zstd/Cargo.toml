@@ -57,6 +57,7 @@ profile = ["std", "bench-arms"]
 # a build that ends up with two installers fails to compile with
 # `the #[global_allocator] in this crate conflicts with global allocator in:
 # rusty_alloc_default`, which names the culprit.
+# Needs Rust 1.88 (rusty_alloc 2.7.0); the default build keeps the 1.85 floor.
 rusty-alloc = ["dep:rusty_alloc_default"]
 # DecSeq loop anatomy ladder (`dsloop.rs`). Adds a per-sequence arm dispatch to
 # the decode loop, so it is NOT part of `profile`: it perturbs the very loop it

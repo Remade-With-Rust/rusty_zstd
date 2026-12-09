@@ -6,7 +6,9 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 homepage.workspace = true
-rust-version.workspace = true
+# rusty_alloc 2.7.0 (linked unconditionally here) needs 1.88; the library
+# itself stays on the workspace floor.
+rust-version = "1.88"
 description = "Harness: shells out to pinned C zstd; never links libzstd"
 readme = "README.md"
 # Build the examples with `--features profile`: over half of the 455 instruments

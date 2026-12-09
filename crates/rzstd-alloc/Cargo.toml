@@ -6,12 +6,14 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 homepage.workspace = true
-rust-version.workspace = true
+# rusty_alloc 2.7.0 (linked unconditionally here) needs 1.88; the library
+# itself stays on the workspace floor.
+rust-version = "1.88"
 description = "rusty_alloc seam for rusty_zstd deliverables — never depend on rusty_alloc-api from feature code"
 publish = false
 
 [dependencies]
-rusty_alloc-api = { version = "2.6.0" }
+rusty_alloc-api = { version = "2.7.0" }
 
 [lints]
 workspace = true
