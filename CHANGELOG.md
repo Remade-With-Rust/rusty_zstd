@@ -6,6 +6,17 @@ based on [Keep a Changelog](https://keepachangelog.com/); this project uses
 
 ## [Unreleased]
 
+### Released -- 0.5.2 (2026-12-09): a `zstd` compat shim, rusty_alloc 2.7.0
+
+- `compat/zstd` (unpublished): `[patch.crates-io] zstd = { git = ..., tag =
+  "rusty_zstd-v0.5.2" }` takes `zstd-sys` (C) out of parquet / arrow-ipc 58
+  graphs. Asked for by disco-ontology, whose pure-Rust DataFusion port could
+  not read zstd Parquet. Checked by building both crates against it (no
+  `zstd-safe`/`zstd-sys` left) and cross-reading zstd Parquet and Arrow IPC
+  files with the C-backed build in both directions.
+- rusty_alloc 2.7.0 for the CLI, bench and ESP32-S3 firmware; the three crates
+  that always link it declare Rust 1.88 (rusty_alloc's own floor).
+
 ### Released -- 0.5.0 (2026-11-08): the held-over issues (#25, #32, #33)
 
 The three issues 0.4.1 left open because their fixes change output or API.

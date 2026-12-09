@@ -36,7 +36,7 @@ bindgen = []
 doc-cfg = []
 
 [dependencies]
-rusty_zstd = { version = "0.5.1", path = "../../crates/rusty_zstd" }
+rusty_zstd = { version = "0.5.2", path = "../../crates/rusty_zstd" }
 
 [lints]
 workspace = true

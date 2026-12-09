@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.2](https://github.com/Remade-With-Rust/rusty_zstd/compare/rusty_zstd-v0.5.1...rusty_zstd-v0.5.2) - 2026-12-09
+
+Compressed and decoded output are byte-identical to 0.5.1.
+
+### Added
+
+- `compat/zstd`: an unpublished package named `zstd` at `0.13.3` that serves
+  the `zstd` crate's API from rusty_zstd, for `[patch.crates-io]`. With it,
+  parquet and arrow-ipc 58 (and DataFusion 54+ above them) build with no
+  `zstd-safe` or `zstd-sys` in the graph. zstd-compressed Parquet and Arrow
+  IPC files written by the C-backed crates read back identically through it,
+  and the reverse. Covers `bulk`, `Encoder`/`Decoder`, `encode_all`/`decode_all`,
+  the level constants and `zstd_safe::get_frame_content_size`; `stream::raw`
+  and `dict` are not provided (see `compat/zstd/README.md`)
+
+### Changed
+
+- *(alloc)* the CLI and bench binaries move to rusty_alloc 2.7.0 (were
+  2.6.0), and the optional `rusty-alloc` feature resolves to it through
+  `rusty_alloc_default` 0.1.6. rusty_alloc 2.7.0 needs Rust 1.88, so
+  `rzstd-alloc`, `rusty_zstd-cli` and `rusty_zstd-bench` now declare 1.88. The
+  library keeps its 1.85 floor in its default build
+
 ## [0.5.1](https://github.com/Remade-With-Rust/rusty_zstd/compare/rusty_zstd-v0.5.0...rusty_zstd-v0.5.1) - 2026-11-23
 
 ### Other
