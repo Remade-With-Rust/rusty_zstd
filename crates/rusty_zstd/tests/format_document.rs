@@ -16,7 +16,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use rusty_zstd::{Decompressor, Dictionary, Error};
+use rusty_zstd::{Compressor, Decompressor, Dictionary, Error, Flush};
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -492,5 +492,60 @@ fn window_size_offsets_and_the_dictionary() {
         &frame(&full, &[], 4, 1024),
         Some(&dict),
         &at_window,
+    );
+}
+
+/// 0.4.8: "The values 2^64-2 and 2^64-1 are reserved, they are not valid
+/// `Frame_Content_Size`. ... an encoder must not write them, and a decoder
+/// must reject a frame that does." libzstd uses them as its "error" and
+/// "unknown" sentinels.
+#[test]
+fn reserved_content_sizes_are_corrupt() {
+    let frame = |fcs: u64| {
+        let mut f = MAGIC.to_vec();
+        f.extend_from_slice(&[0xC0, 0x00]); // an 8-byte Frame_Content_Size, a 1 KiB window
+        f.extend_from_slice(&fcs.to_le_bytes());
+        push_block(&mut f, true, 0, b"ABC");
+        f
+    };
+    for fcs in [u64::MAX, u64::MAX - 1] {
+        corrupt(
+            &format!("Frame_Content_Size {fcs}"),
+            &frame(fcs),
+            None,
+            Error::Corruption,
+        );
+        assert_eq!(
+            rusty_zstd::content_size(&frame(fcs)),
+            Err(Error::Corruption),
+            "{fcs}"
+        );
+    }
+    // The next value down is a size like any other: only too large to be right here.
+    let below = frame(u64::MAX - 2);
+    assert_eq!(rusty_zstd::content_size(&below), Ok(Some(u64::MAX - 2)));
+    assert!(rusty_zstd::decompress(&below).is_err());
+    valid("Frame_Content_Size 3", &frame(3), None, b"ABC");
+
+    // The encoder will not write them: a pledge of either fails before any output.
+    for pledge in [u64::MAX, u64::MAX - 1] {
+        let mut c = Compressor::new(3).unwrap();
+        c.set_pledged_src_size(pledge);
+        let mut out = [0u8; 64];
+        assert_eq!(
+            c.stream(b"ABC", &mut out, Flush::Continue)
+                .map(|s| s.output_produced),
+            Err(Error::ContentSizeTooLarge),
+            "pledge {pledge}"
+        );
+    }
+    let mut c = Compressor::new(3).unwrap();
+    c.set_pledged_src_size(3);
+    let mut out = [0u8; 64];
+    let s = c.stream(b"ABC", &mut out, Flush::End).unwrap();
+    assert!(s.done);
+    assert_eq!(
+        rusty_zstd::decompress(&out[..s.output_produced]).as_deref(),
+        Ok(&b"ABC"[..])
     );
 }

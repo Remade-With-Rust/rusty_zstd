@@ -255,7 +255,10 @@ impl Compressor {
     /// [`Self::stream`] call; it is written as Frame_Content_Size. Feeding
     /// more than the pledge, or ending the frame short of it, fails with
     /// [`Error::ContentSizeMismatch`] before a last block is written, and
-    /// the error sticks until [`Self::reset`]. Applies to one frame.
+    /// the error sticks until [`Self::reset`]. Applies to one frame. A pledge
+    /// of `u64::MAX - 1` or `u64::MAX` (reserved Frame_Content_Size values)
+    /// fails the next call with [`Error::ContentSizeTooLarge`], before any
+    /// output.
     pub fn set_pledged_src_size(&mut self, size: u64) {
         self.next_frame_if_finished();
         if !self.started {
@@ -429,6 +432,12 @@ impl Compressor {
         // Issue #24: check the pledge as input arrives and before a last
         // block, never after it -- the frame must not end with a wrong size.
         if let Some(p) = self.pledged {
+            // 2^64-2 and 2^64-1 are reserved Frame_Content_Size values (the
+            // format document, 0.4.8): an encoder must not write them, and no
+            // frame can be that long. Fail before the header goes out.
+            if p >= u64::MAX - 1 {
+                return Err(self.fail(Error::ContentSizeTooLarge));
+            }
             let taken = self.produced_in + self.pending() as u64;
             let after = taken.saturating_add(input.len() as u64);
             if after > p || (flush == Flush::End && after != p) {

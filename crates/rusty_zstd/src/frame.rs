@@ -109,7 +109,13 @@ pub(crate) fn parse_zstd_header(r: &mut Reader<'_>) -> Result<FrameHeader, Error
         0 => None,
         1 => Some(u64::from(r.u16_le()?) + 256),
         2 => Some(u64::from(r.u32_le()?)),
-        3 => Some(r.u64_le()?),
+        // The format document (0.4.8): 2^64-2 and 2^64-1 are reserved, "a
+        // decoder must reject a frame that does" write them. libzstd uses them
+        // as its "error" and "unknown" sentinels, so they cannot be sizes.
+        3 => match r.u64_le()? {
+            n if n >= u64::MAX - 1 => return Err(Error::Corruption),
+            n => Some(n),
+        },
         _ => return Err(Error::BadMagic),
     };
 
