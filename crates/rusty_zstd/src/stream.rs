@@ -905,10 +905,13 @@ impl Decompressor {
             }
             let b = self.in_bytes();
             let n = u32::from_le_bytes([b[4], b[5], b[6], b[7]]) as usize;
-            if self.in_avail() < 8 + n {
+            // It is buffered whole. With 32-bit addresses the largest cannot
+            // be, and `8 + n` would wrap to a frame of no bytes, for ever.
+            let whole = n.checked_add(8).ok_or(Error::ContentSizeTooLarge)?;
+            if self.in_avail() < whole {
                 return Ok(false);
             }
-            self.in_off += 8 + n;
+            self.in_off += whole;
             return Ok(true);
         }
         if magic != MAGIC {
@@ -956,7 +959,10 @@ impl Decompressor {
                 // one and by a flat 8 MiB either way, so a hostile header
                 // cannot make this allocate past the cap unverified.
                 {
-                    let keep = 2 * h.window_size + 2 * u64::from(h.block_size_max());
+                    let keep = h
+                        .window_size
+                        .saturating_add(u64::from(h.block_size_max()))
+                        .saturating_mul(2);
                     let want = h
                         .content_size
                         .map(|cs| cs.saturating_add(u64::from(h.block_size_max())).min(keep))
@@ -1079,7 +1085,7 @@ impl Decompressor {
     fn compact(&mut self) {
         let window = self
             .header
-            .map(|h| h.window_size as usize)
+            .map(|h| usize::try_from(h.window_size).unwrap_or(usize::MAX))
             .unwrap_or(BLOCKSIZE_MAX as usize);
         let keep_from = self.decoded.len().saturating_sub(window);
         let drop = self.decoded_off.min(keep_from);
@@ -1105,7 +1111,7 @@ impl Decompressor {
         // as the encoder's: the win scales with compaction FREQUENCY (high when
         // the window is small) and the memory cost with window SIZE.
         let extra = window.min(SLIDE_EXTRA_MAX);
-        if drop >= (window + extra).max(64 * 1024) {
+        if drop >= window.saturating_add(extra).max(64 * 1024) {
             #[cfg(feature = "profile")]
             {
                 DEC_COMPACT[0].fetch_add(1, core::sync::atomic::Ordering::Relaxed);

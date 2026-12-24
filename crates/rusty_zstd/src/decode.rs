@@ -1064,10 +1064,13 @@ mod tests {
             let mut f = alloc::vec![0x28, 0xB5, 0x2F, 0xFD, 0xC0, 0x00];
             f.extend_from_slice(&fcs.to_le_bytes());
             let mut dst = Vec::new();
-            assert_eq!(
-                decompress_into(&mut dst, &f).unwrap_err(),
+            // With 32-bit addresses none of them can fit.
+            let want = if usize::try_from(fcs).is_ok() {
                 Error::UnexpectedEof
-            );
+            } else {
+                Error::ContentSizeTooLarge
+            };
+            assert_eq!(decompress_into(&mut dst, &f).unwrap_err(), want);
             assert!(
                 dst.capacity() < 1 << 20,
                 "reserved {} for FCS {fcs}",

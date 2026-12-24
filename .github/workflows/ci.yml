@@ -74,6 +74,13 @@ jobs:
       # is the `no_std + alloc` code an embedded target gets.
       - name: Refused allocations are errors without std
         run: cargo test -p rusty_zstd --release --no-default-features --features alloc --test alloc_failure
+      # 32-bit addresses, run rather than only checked: sizes and offsets from
+      # hostile frames wrap there and nowhere else.
+      - name: Tests in 32 bits
+        if: matrix.os == 'windows-latest'
+        run: |
+          rustup target add i686-pc-windows-msvc
+          cargo test -p rusty_zstd --release --target i686-pc-windows-msvc --lib --test format_corners --test strict_bitstream --test alloc_failure
       - name: Doc tests (the README's examples)
         run: cargo test -p rusty_zstd --doc
       - name: CLI version + aliases

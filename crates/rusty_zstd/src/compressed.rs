@@ -839,14 +839,7 @@ fn decode_seq_header(
     let mut pos = 0usize;
     let byte0 = src[0];
     pos += 1;
-    let nseq = if byte0 == 0 {
-        // Literals-only block: this is tail work, not header work.
-        drop(g_hdr);
-        let _g = crate::prof::scope(crate::prof::Stage::DecSeqTail);
-        grow(out, literals.len())?;
-        out.extend_from_slice(literals);
-        return Ok(None);
-    } else if byte0 < 128 {
+    let nseq = if byte0 < 128 {
         byte0 as u32
     } else if byte0 < 255 {
         if pos >= src.len() {
@@ -864,6 +857,19 @@ fn decode_seq_header(
         pos += 2;
         u32::from(b1) + (u32::from(b2) << 8) + 0x7F00
     };
+    // Written in one byte or, as libzstd also reads it, in two; and nothing
+    // after it.
+    if nseq == 0 {
+        if pos != src.len() {
+            return Err(Error::Corruption);
+        }
+        // Literals-only block: this is tail work, not header work.
+        drop(g_hdr);
+        let _g = crate::prof::scope(crate::prof::Stage::DecSeqTail);
+        grow(out, literals.len())?;
+        out.extend_from_slice(literals);
+        return Ok(None);
+    }
     if pos >= src.len() {
         return Err(Error::Corruption);
     }
@@ -1443,11 +1449,19 @@ fn decode_sequences_inner<const ASM: bool>(
             //                                             the literals: negative
             //                                             means before its start
             // Every magnitude is < 2^32, so the OR's sign bit is exactly "some
-            // condition failed". The slow arm below re-derives everything -- it is
+            // condition failed" -- in 64 bits. In 32, offsets from 2^31 up wrap
+            // `from` and `win_eff - off` back to positive: `far` refuses them.
+            // The slow arm below re-derives everything -- it is
             // the pre-fuse code, verbatim, and byte-identity holds because the
             // fused predicate is precisely the conjunction of the tests it
             // replaces.
+            let far = if cfg!(target_pointer_width = "64") {
+                0
+            } else {
+                off
+            };
             let fused = b_ok
+                | far
                 | 16usize.wrapping_sub(n)
                 | lit_last.wrapping_sub(lit_p as usize)
                 | 32usize.wrapping_sub(mlen)

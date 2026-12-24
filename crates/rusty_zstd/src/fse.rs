@@ -289,7 +289,7 @@ impl<const N: usize> Spread<N> {
         // ([`FseView::entry_u32`], `seqasm.rs`) rest on this one test. Every
         // state then gets a symbol, and a symbol of count `c` (1 for "less than
         // one") exactly the states `c..2 * c`.
-        if self.common + self.low != size || self.low == size {
+        if self.common + self.low != size {
             return Err(Error::Corruption);
         }
         decode.clear();
@@ -2170,10 +2170,9 @@ mod tests {
             let sym = kind.marked(s as u8);
             if p == -1 {
                 decode[high_threshold].symbol = sym;
-                if high_threshold == 0 {
-                    return Err(Error::Corruption);
-                }
-                high_threshold -= 1;
+                // Below 0 when every symbol is "less than one": then none is
+                // left to spread.
+                high_threshold = high_threshold.wrapping_sub(1);
                 symbol_next[usize::from(sym)] = 1;
             } else if p > 0 {
                 symbol_next[usize::from(sym)] = p as u16;
