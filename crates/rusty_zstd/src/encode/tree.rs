@@ -280,6 +280,9 @@ pub(crate) fn measured_lit_bits(section_bytes: usize, literal_count: usize) -> u
 }
 
 pub(crate) fn opt_lit_cost(tables: &MatchTables) -> u32 {
+    // Only the override is `std`: the shipped price below is the same in every
+    // build. `no_std` returned the constant 6 and wrote different bytes for
+    // costly literals in the optimal parser (tests/no_std_output.rs).
     #[cfg(feature = "std")]
     {
         use core::sync::atomic::Ordering;
@@ -298,15 +301,13 @@ pub(crate) fn opt_lit_cost(tables: &MatchTables) -> u32 {
         if e != NO_OVERRIDE {
             return e;
         }
-        // ONE-SIDED: only ever RAISE the price above the historical constant, so
-        // blocks whose literals are cheap keep exactly today's parse.
-        match tables.opt_lit_price {
-            0 => 6,
-            m => m.max(6),
-        }
     }
-    #[cfg(not(feature = "std"))]
-    6
+    // ONE-SIDED: only ever RAISE the price above the historical constant, so
+    // blocks whose literals are cheap keep exactly today's parse.
+    match tables.opt_lit_price {
+        0 => 6,
+        m => m.max(6),
+    }
 }
 
 pub(crate) static OPT_LIT_ARM: core::sync::atomic::AtomicU32 =
@@ -433,6 +434,10 @@ pub fn take_opt_rep() -> (u64, u64, u64) {
     )
 }
 
+/// The shipped back-fill: on. `no_std` had it off, and wrote different bytes
+/// from the optimal parser (tests/no_std_output.rs).
+const OPT_FILL_SHIPPED: bool = true;
+
 /// GATE 11 @ L19: back-fill the span the `sufficient_len` jump skips.
 ///
 /// SHIPPED ON, dispatched on the frame's PEAK bytes-per-rep-probe. Ungated it
@@ -449,12 +454,12 @@ pub(crate) fn opt_fill_enabled() -> bool {
         if c != 0 {
             return c == 2;
         }
-        let v = crate::env_knob_not0("RZSTD_OPT_FILL", true);
+        let v = crate::env_knob_not0("RZSTD_OPT_FILL", OPT_FILL_SHIPPED);
         OPT_FILL_C.store(if v { 2 } else { 1 }, Ordering::Relaxed);
         v
     }
     #[cfg(not(feature = "std"))]
-    false
+    OPT_FILL_SHIPPED
 }
 #[cfg(feature = "std")]
 pub(crate) static OPT_FILL_C: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);

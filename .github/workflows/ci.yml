@@ -74,6 +74,11 @@ jobs:
       # is the `no_std + alloc` code an embedded target gets.
       - name: Refused allocations are errors without std
         run: cargo test -p rusty_zstd --release --no-default-features --features alloc --test alloc_failure
+      # The encoder's shipping defaults are compiled a second time for
+      # `no_std`; this checks a `no_std + alloc` build writes the bytes a `std`
+      # build does (the `Test` step runs the same file with `std`).
+      - name: Compressed bytes without std
+        run: cargo test -p rusty_zstd --release --no-default-features --features alloc --test no_std_output
       # 32-bit addresses, run rather than only checked: sizes and offsets from
       # hostile frames wrap there and nowhere else.
       - name: Tests in 32 bits
