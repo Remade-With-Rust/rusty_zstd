@@ -3333,11 +3333,14 @@ fn worth_huffman_from(freq: &[u32; 256], n: u32, len: usize) -> bool {
     sum_sq.saturating_mul(128) >= u64::from(n) * u64::from(n)
 }
 
-/// Sample peak in 0..=1000 (`max_freq * 1000 / n_sampled`). 0 if too small to sample.
+/// Sample peak in 0..=1000 (`max_freq * 1000 / n_sampled`). 0 if too small to
+/// sample, and 0 without `profile`: the peak only feeds the block taps, which
+/// are no-ops then, and the optimizer kept the count for its bounds checks (1.8K
+/// instructions of a 1 KiB message at L1).
 #[cfg(feature = "alloc")]
 pub(crate) fn lit_sample_peak(lits: &[u8]) -> u32 {
     const SAMPLE: usize = 256;
-    if lits.len() < 64 {
+    if !cfg!(feature = "profile") || lits.len() < 64 {
         return 0;
     }
     let mut freq = [0u32; 256];
