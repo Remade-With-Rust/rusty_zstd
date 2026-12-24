@@ -223,8 +223,8 @@ fn silesia_mr_prefix_entropy_oracle() {
                     );
                 }
                 crate::compressed::decode_sequences(
-                    seq_bytes,
-                    &got_lits,
+                    (seq_bytes, 0),
+                    (&got_lits, got_lits.len()),
                     &mut decoded,
                     1u64 << params.window_log.min(31),
                     crate::compressed::BlockBound::new(crate::BLOCKSIZE_MAX),

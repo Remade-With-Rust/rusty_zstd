@@ -569,10 +569,23 @@ fn decode_zstd_frame(
                     // Never past what the caller will accept: a guess from one
                     // RLE block took a 200 KB cap to 64 MiB (rickeyski).
                     let room = out_cap.saturating_sub(out.len());
-                    let cap = want.min(64 << 20).min(room.saturating_add(COPY_PAD));
-                    if cap > out.capacity().saturating_sub(out.len()) {
+                    let most = room.saturating_add(COPY_PAD).min(64 << 20);
+                    let mut reserve = |cap: usize| {
+                        if cap <= out.capacity().saturating_sub(out.len()) {
+                            return true;
+                        }
                         crate::copies::add(crate::copies::C_DEC_RESERVE, cap);
-                        let _ = out.try_reserve(cap);
+                        out.try_reserve(cap).is_ok()
+                    };
+                    // A little short is the dear mistake: the last block then
+                    // moves the whole output, with both copies live. So an
+                    // eighth more, and the room every block asks for beyond
+                    // what it writes; without them if the heap has not got it.
+                    let roomy = want
+                        .saturating_add(want / 8)
+                        .saturating_add(block_max as usize + COPY_PAD);
+                    if !reserve(roomy.min(most)) {
+                        reserve(want.min(most));
                     }
                 }
             }

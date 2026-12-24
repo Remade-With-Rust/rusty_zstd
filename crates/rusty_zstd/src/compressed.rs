@@ -200,6 +200,10 @@ impl BlockState {
 /// CUT 1); a caller that knows the frame's size reserves the pad up front too.
 pub(crate) const COPY_PAD: usize = 64;
 
+/// Zero bytes after a block's literals: a 16-byte load may start anywhere up
+/// to their end.
+const LIT_PAD: usize = 16;
+
 /// How much one compressed block may regenerate, and what overrunning means.
 ///
 /// The format's own bound is Block_Maximum_Size, up to 128 KiB. The frame's
@@ -288,21 +292,25 @@ fn decode_compressed_block_inner(
 ) -> Result<(), Error> {
     let mut r = Reader::new(payload);
     let before = r.remaining();
-    let literals = {
+    let mut literals = {
         let _l = crate::prof::scope(crate::prof::Stage::DecodeLiterals);
         let recycle = core::mem::take(&mut state.lit_buf);
         decode_literals(recycle, &mut r, state, bound)?
     };
+    // So the assembly loop can take the last ones 16 at a time too.
+    let lits_len = literals.len();
+    grow(&mut literals, LIT_PAD)?;
+    literals.extend_from_slice(&[0; LIT_PAD]);
     // Bit accountant, decode side. Running this over C's OWN frame gives C's
     // literals/sequences split in the same units as the encoder's counters,
     // which is the only way to attribute our size gap to a section.
     crate::prof::note_emit_lit((before - r.remaining()) as u64);
     crate::prof::note_emit_seq(r.remaining() as u64);
-    let seq_bytes = r.take(r.remaining())?;
+    let seq_at = payload.len() - r.remaining();
     let _s = crate::prof::scope(crate::prof::Stage::DecodeSeq);
     let r = decode_sequences(
-        seq_bytes,
-        &literals,
+        (payload, seq_at),
+        (&literals, lits_len),
         out,
         window_size,
         bound,
@@ -435,7 +443,7 @@ pub(crate) fn decode_literals(
             let src = r.take(regen as usize)?;
             let mut out = recycle;
             out.clear();
-            grow(&mut out, src.len())?;
+            grow(&mut out, src.len() + LIT_PAD)?;
             out.extend_from_slice(src);
             Ok(out)
         }
@@ -443,7 +451,7 @@ pub(crate) fn decode_literals(
             let b = r.u8()?;
             let mut out = recycle;
             out.clear();
-            grow(&mut out, regen as usize)?;
+            grow(&mut out, regen as usize + LIT_PAD)?;
             out.resize(regen as usize, b);
             Ok(out)
         }
@@ -507,7 +515,7 @@ fn decode_huff_streams(
     // suffices, which it does after the first block.
     let mut out = recycle;
     out.clear();
-    grow(&mut out, regen as usize)?;
+    grow(&mut out, regen as usize + LIT_PAD)?;
     out.resize(regen as usize, 0);
     if n_streams == 1 {
         table.decode_stream(src, &mut out)?;
@@ -667,8 +675,8 @@ const fn pk_bits(w: u32) -> u8 {
 /// `decode_sequences_inner` is `#[inline(always)]` so its body is compiled into
 /// both wrappers -- once at baseline, once with AVX2 enabled.
 pub(crate) fn decode_sequences(
-    src: &[u8],
-    literals: &[u8],
+    src: (&[u8], usize),
+    literals: (&[u8], usize),
     out: &mut Vec<u8>,
     window_size: u64,
     bound: BlockBound,
@@ -682,7 +690,8 @@ pub(crate) fn decode_sequences(
     // has_bmi2()` for a body with zero ymm.
     if seqloop_avx2_on() && crate::simd::has_bmi2() {
         crate::kreach::hit(crate::kreach::K_DEC_SEQ);
-        // SAFETY: guarded by a runtime AVX2 check; the body is identical.
+        // SAFETY: guarded by a runtime BMI2 and LZCNT check; the body is
+        // identical.
         #[allow(unsafe_code)]
         return unsafe {
             decode_sequences_avx2(
@@ -699,7 +708,7 @@ pub(crate) fn decode_sequences(
         };
     }
     crate::kreach::miss(crate::kreach::K_DEC_SEQ);
-    decode_sequences_inner(
+    decode_sequences_inner::<false>(
         src,
         literals,
         out,
@@ -733,8 +742,8 @@ pub(crate) fn decode_sequences(
 #[target_feature(enable = "bmi2,lzcnt")]
 #[allow(unsafe_code)]
 unsafe fn decode_sequences_avx2(
-    src: &[u8],
-    literals: &[u8],
+    src: (&[u8], usize),
+    literals: (&[u8], usize),
     out: &mut Vec<u8>,
     window_size: u64,
     bound: BlockBound,
@@ -743,7 +752,7 @@ unsafe fn decode_sequences_avx2(
     frame_start: usize,
     frame_skipped: usize,
 ) -> Result<(), Error> {
-    decode_sequences_inner(
+    decode_sequences_inner::<true>(
         src,
         literals,
         out,
@@ -925,9 +934,9 @@ fn decode_seq_header(
 }
 
 #[inline(always)]
-fn decode_sequences_inner(
-    src: &[u8],
-    literals: &[u8],
+fn decode_sequences_inner<const ASM: bool>(
+    src: (&[u8], usize),
+    literals: (&[u8], usize),
     out: &mut Vec<u8>,
     window_size: u64,
     bound: BlockBound,
@@ -936,6 +945,12 @@ fn decode_sequences_inner(
     frame_start: usize,
     frame_skipped: usize,
 ) -> Result<(), Error> {
+    // The block's payload and where its sequence section starts; its literals,
+    // with [`LIT_PAD`] more bytes, and how many there are.
+    let (payload, seq_at) = src;
+    let src = payload.get(seq_at..).ok_or(Error::Corruption)?;
+    let (padded_literals, lits_len) = literals;
+    let literals = padded_literals.get(..lits_len).ok_or(Error::Corruption)?;
     if src.is_empty() {
         return Err(Error::Corruption);
     }
@@ -1021,7 +1036,6 @@ fn decode_sequences_inner(
     let fast_arms = litcopy_arm & wide_arm;
     // COPYMATCH-III WIN 7: the literal buffer's length, hoisted -- the tier
     // tests compare against a register instead of re-deriving per sequence.
-    let lits_len = literals.len();
     // WIN 6: the literal SOURCE as two register recurrences -- a read pointer
     // and a remaining count -- instead of a spilled `lit_pos` re-loaded and
     // re-subtracted per sequence. `lit_pos` is derived (`lits_len - lit_rem`)
@@ -1032,8 +1046,8 @@ fn decode_sequences_inner(
     // the remaining count from the pointers when it needs it.
     // SAFETY: `lit_pos <= lits_len`, so the offset is in bounds.
     #[allow(unsafe_code)]
-    let mut lit_p = unsafe { literals.as_ptr().add(lit_pos) };
-    let lit_start = literals.as_ptr();
+    let mut lit_p = unsafe { padded_literals.as_ptr().add(lit_pos) };
+    let lit_start = padded_literals.as_ptr();
     // Wrapping on tiny buffers; the fused wrapping compare handles it.
     let lit_guard = lits_len.wrapping_sub(16);
     // Hoisted for the reason `litcopy_arm` is: an atomic load will not leave a loop.
@@ -1107,9 +1121,9 @@ fn decode_sequences_inner(
                 let ll_w = llv.entry_u32(ll_s);
                 let of_w = ofv.entry_u32(of_s);
                 let ml_w = mlv.entry_u32(ml_s);
-                let ll_code = crate::fse::fse_symbol(ll_w) as usize;
-                let of_code = u32::from(crate::fse::fse_symbol(of_w));
-                let ml_code = crate::fse::fse_symbol(ml_w) as usize;
+                let ll_code = crate::fse::fse_length_code(ll_w) as usize;
+                let of_code = u32::from(crate::fse::fse_nbits(of_w));
+                let ml_code = crate::fse::fse_length_code(ml_w) as usize;
                 debug_assert!(ll_code <= 35 && ml_code <= 52 && of_code <= 31);
                 if !seqcheck && (ll_code > 35 || ml_code > 52 || of_code > 31) {
                     return Err(Error::Corruption);
@@ -1145,7 +1159,7 @@ fn decode_sequences_inner(
                     let _ = br.reload();
                     ll_s = FseTable::advance_w(ll_w, &mut br);
                     ml_s = FseTable::advance_w(ml_w, &mut br);
-                    of_s = FseTable::advance_w(of_w, &mut br);
+                    of_s = FseTable::advance_w(fse::offset_entry(of_w), &mut br);
                 }
                 // Issue the history load now, ~PIPE sequences before use.
                 // Only into the ALREADY-DECODED region: a nearer match is in
@@ -1220,9 +1234,9 @@ fn decode_sequences_inner(
                 let ll_w = llv.entry_u32(ll_s);
                 let of_w = ofv.entry_u32(of_s);
                 let ml_w = mlv.entry_u32(ml_s);
-                let ll_code = crate::fse::fse_symbol(ll_w) as usize;
-                let of_code = u32::from(crate::fse::fse_symbol(of_w));
-                let ml_code = crate::fse::fse_symbol(ml_w) as usize;
+                let ll_code = crate::fse::fse_length_code(ll_w) as usize;
+                let of_code = u32::from(crate::fse::fse_nbits(of_w));
+                let ml_code = crate::fse::fse_length_code(ml_w) as usize;
                 debug_assert!(ll_code <= 35 && ml_code <= 52 && of_code <= 31);
                 if !seqcheck && (ll_code > 35 || ml_code > 52 || of_code > 31) {
                     return Err(Error::Corruption);
@@ -1279,7 +1293,7 @@ fn decode_sequences_inner(
             let _ = br.reload();
             ll_s = FseTable::advance_w(cw_ll, &mut br);
             ml_s = FseTable::advance_w(cw_ml, &mut br);
-            of_s = FseTable::advance_w(cw_of, &mut br);
+            of_s = FseTable::advance_w(fse::offset_entry(cw_of), &mut br);
             let (nw_ll, nw_ml, nw_of, n_lit, n_mat, n_ov) = d11_decode!();
             // Runs a sequence early on purpose: reads `reps` and `litlen`
             // only, never `out` (the D10 block proves the same property).
@@ -1370,13 +1384,327 @@ fn decode_sequences_inner(
     let mut ll_w = llv.entry_u32(ll_s);
     let mut of_w = ofv.entry_u32(of_s);
     let mut ml_w = mlv.entry_u32(ml_s);
+    // The copy half of a sequence, shared by this loop and by the sequences
+    // the assembly loop hands back.
+    macro_rules! execute {
+        ($litlen:expr, $matchlen:expr, $offset:expr) => {{
+            let (litlen, matchlen, offset): (u32, u32, u32) = ($litlen, $matchlen, $offset);
+            // COPYMATCH CUT 2 -> MEGAFUSE: the budget test now lives inside the
+            // fused fast-path predicate below; the slow arm re-derives it.
+            let need = litlen as usize + matchlen as usize;
+            let n = litlen as usize;
+            #[cfg(feature = "dupladder")]
+            if dup == 7 {
+                publish!();
+                for _ in 0..dup_k {
+                    let len = out.len();
+                    let _ = copy_match(out, &mctx, offset, matchlen);
+                    out.truncate(len);
+                }
+                refetch!();
+            }
+            let off = offset as usize;
+            let mlen = matchlen as usize;
+            let next_op = (op as usize).wrapping_add(need);
+            let b_ok = op_end.wrapping_sub(next_op);
+            // Where the match is read from, relative to the buffer's start.
+            let from = (op as usize)
+                .wrapping_add(n)
+                .wrapping_sub(off)
+                .wrapping_sub(base as usize);
+            // ---- THE JOINT-SEQUENCE MEGAFUSE ----------------------------------
+            // SEVEN borrow-free differences, ONE sign test, for the [79.6%, 80.4%]
+            // of sequences (`jointrate.rs`) where both copies take their 16-byte
+            // tiers. What each term retires on the fast path:
+            //   b_ok            = budget - (lit+match)   CUT 2's reject branch
+            //   16 - n                                    lit tier, half
+            //   lit_rem - 16                              lit tier, half -- and it
+            //                                             IMPLIES the input bound
+            //                                             (n <= 16 <= lit_rem), so
+            //                                             that reject's term is
+            //                                             DROPPED as redundant
+            //   32 - mlen, off - 16                       match tier: two 16-byte
+            //                                             copies, the second reading
+            //                                             what the first wrote when
+            //                                             `off < 32`. At 16 bytes
+            //                                             one sequence in five left
+            //                                             this path and mispredicted
+            //                                             (2026-12-23: +5% to +14%
+            //                                             decode on four of five
+            //                                             silesia files). REFUTED
+            //                                             beside it: literals to 32
+            //   from, win_eff - off                       CUT 5's guard with the
+            //                                             `min`/cmov DECOMPOSED
+            //                                             into two terms; `off>=16`
+            //                                             subsumes the `off >= 1`
+            //                                             wrap-guard. `from` is the
+            //                                             match source's distance
+            //                                             into the buffer, after
+            //                                             the literals: negative
+            //                                             means before its start
+            // Every magnitude is < 2^32, so the OR's sign bit is exactly "some
+            // condition failed". The slow arm below re-derives everything -- it is
+            // the pre-fuse code, verbatim, and byte-identity holds because the
+            // fused predicate is precisely the conjunction of the tests it
+            // replaces.
+            let fused = b_ok
+                | 16usize.wrapping_sub(n)
+                | lit_last.wrapping_sub(lit_p as usize)
+                | 32usize.wrapping_sub(mlen)
+                | off.wrapping_sub(16)
+                | from
+                | win_eff.wrapping_sub(off);
+            if fast_arms & ((fused as isize) >= 0) {
+                // SAFETY: `lit_rem >= 16` gives 16 readable literal bytes;
+                // `off >= 16` with `from >= 0` makes each 16-byte source end at or
+                // before where it is copied to; the block invariant gives
+                // `need + 64` writable bytes past `op`; only `n + mlen` are
+                // published.
+                #[allow(unsafe_code)]
+                unsafe {
+                    #[cfg(feature = "profile")]
+                    {
+                        DEC_LIT16.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                        DEC_MATCH16.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                    }
+                    note_band(2, mlen);
+                    core::ptr::copy_nonoverlapping(lit_p, op, 16);
+                    lit_p = lit_p.add(n);
+                    let d = op.add(n);
+                    core::ptr::copy_nonoverlapping(d.sub(off), d, 16);
+                    core::ptr::copy_nonoverlapping(d.sub(off).add(16), d.add(16), 16);
+                    // ONE cursor advance for both copies (WIN 12 killed the
+                    // `lit_rem` update that used to sit beside it).
+                    op = op.add(need);
+                }
+            } else {
+                // ---- SLOW ARM: the pre-fuse path, verbatim ------------------------
+                // D31 REFUTED: `saturating_sub` here measured **+4** and did not move
+                // the pad count -- so this subtraction was never the remaining pad in
+                // `decode_compressed_block`, and its check was already folded into the
+                // `(b_ok | l_ok) < 0` test below. Seventh and last refutation in the
+                // pad class.
+                let dst = (op as usize).wrapping_sub(base as usize);
+                let lit_off = (lit_p as usize).wrapping_sub(lit_start as usize);
+                let lit_rem = lits_len - lit_off;
+                let l_ok = lit_rem.wrapping_sub(n);
+                if ((b_ok | l_ok) as isize) < 0 {
+                    return Err(if (l_ok as isize) < 0 {
+                        Error::Corruption
+                    } else {
+                        bound.over
+                    });
+                }
+                // WIN 4: single branch, FORCED arithmetically like WIN 5 -- the setcc
+                // form proved allocator-unstable (LLVM re-split it on a later build).
+                // `n <= 16` and `lit_rem >= 16` are both borrow-free subtractions.
+                if litcopy_arm
+                    & ((((16usize.wrapping_sub(n)) | (lit_rem.wrapping_sub(16))) as isize) >= 0)
+                {
+                    // SAFETY: as the fused path's literal half.
+                    #[allow(unsafe_code)]
+                    unsafe {
+                        #[cfg(feature = "profile")]
+                        DEC_LIT16.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                        core::ptr::copy_nonoverlapping(lit_p, op, 16);
+                        lit_p = lit_p.add(n);
+                        op = op.add(n);
+                    }
+                } else {
+                    // WIN 10: the fallback goes STRAIGHT to the cold rungs -- routing
+                    // it back through the inline tier re-asked (and re-emitted) the
+                    // exact test that just failed. The input bound above already
+                    // holds, so the cold precondition (`end <= lits_len`) does too.
+                    // SECTION 27: literal raw protocol first. SAFETY: `lit_rem`
+                    // literals are readable (the input bound just passed); the block
+                    // invariant gives `n + 64` writable bytes.
+                    #[allow(unsafe_code)]
+                    let raw = if litcopy_arm {
+                        unsafe { lit_cold_raw(lit_p, lit_rem, op, n) }
+                    } else {
+                        None
+                    };
+                    match raw {
+                        Some((np, nop)) => {
+                            lit_p = np;
+                            op = nop;
+                        }
+                        None => {
+                            publish!();
+                            let mut lit_pos = lit_off;
+                            let end = lit_pos + n;
+                            if litcopy_arm {
+                                copy_literals_cold::<true>(
+                                    literals,
+                                    &mut lit_pos,
+                                    end,
+                                    n,
+                                    out,
+                                    dst,
+                                )?;
+                            } else {
+                                copy_literals_cold::<false>(
+                                    literals,
+                                    &mut lit_pos,
+                                    end,
+                                    n,
+                                    out,
+                                    dst,
+                                )?;
+                            }
+                            #[allow(unsafe_code)]
+                            unsafe {
+                                lit_p = literals.as_ptr().add(lit_pos);
+                            }
+                            refetch!();
+                        }
+                    }
+                }
+                {
+                    // WIN 1's match side: CUT 5's fused guard and the 16-byte tier on
+                    // the raw cursors; everything else publishes and takes the cold
+                    // monomorph, refetching `base` because the cold rungs may grow.
+                    // WIN 3 folded the dict dispatch into this guard via `win_eff`.
+                    let dst = (op as usize).wrapping_sub(base as usize);
+                    if off.wrapping_sub(1) >= dst.min(win_eff) {
+                        if nodict {
+                            return Err(Error::Corruption);
+                        }
+                        publish!();
+                        copy_match_dict_cold(out, &mctx, offset, matchlen)?;
+                        refetch!();
+                    } else {
+                        // WIN 5: ONE branch, forced arithmetically -- the `&` form still
+                        // emitted two compare-and-branch pairs here. `off >= 16` leaves
+                        // `off - 16` borrow-free; `mlen <= 16` leaves `16 - mlen`
+                        // borrow-free; both magnitudes are far below 2^63, so the OR of
+                        // the two wrapping differences is sign-negative exactly when
+                        // either condition fails. One `or`, one sign test.
+                        if wide_arm
+                            & ((((off.wrapping_sub(16)) | (16usize.wrapping_sub(mlen))) as isize)
+                                >= 0)
+                        {
+                            // SAFETY: `off >= 16` = readable + disjoint (CUT 5 proved
+                            // `off <= dst`); 16 writable bytes by the block invariant;
+                            // only `mlen <= 16` published via `dst`.
+                            #[allow(unsafe_code)]
+                            unsafe {
+                                #[cfg(feature = "profile")]
+                                DEC_MATCH16.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                                note_band(2, mlen);
+                                core::ptr::copy_nonoverlapping(op.sub(off), op, 16);
+                                op = op.add(mlen);
+                            }
+                        } else {
+                            // SECTION 27: the raw protocol first -- ~99% of cold calls
+                            // skip the publish/refetch boundary entirely. SAFETY: the
+                            // guard above proved `1 <= off <= dst`; the block invariant
+                            // gives `mlen + 64` writable bytes.
+                            #[allow(unsafe_code)]
+                            let raw = if wide_arm {
+                                unsafe { match_cold_raw(op, off, mlen) }
+                            } else {
+                                None
+                            };
+                            match raw {
+                                Some(nop) => op = nop,
+                                None => {
+                                    publish!();
+                                    if wide_arm {
+                                        copy_from_decoded_cold(true, true, out, dst, off, mlen)?;
+                                    } else {
+                                        copy_from_decoded_cold(true, false, out, dst, off, mlen)?;
+                                    }
+                                    refetch!();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }};
+    }
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_pointer_width = "64",
+        feature = "std",
+        not(miri)
+    ))]
+    // Not with a window below the smallest offset it copies, a stream shorter
+    // than its reader, or, FOR MEMORY SAFETY, an offset code whose bits do not
+    // fit one refill beside the largest three state updates.
+    let mut fast = if ASM
+        && seqasm_on()
+        && seqcheck
+        && fast_arms
+        && !prefetch_arm
+        && rem > 1
+        && bitstream.len() >= 8
+        && padded_literals.len() - lits_len >= LIT_PAD
+        && win_lim >= 16
+        && (ll.accuracy_log + ml.accuracy_log + of.accuracy_log <= 25
+            || of.decode.iter().all(|e| e.num_bits < 31))
+    {
+        Some(crate::seqasm::Ctx::new(
+            [llv.as_ptr(), mlv.as_ptr(), ofv.as_ptr()],
+            payload,
+            seq_at + pos,
+            (lit_start as usize).wrapping_add(lits_len),
+            win_lim,
+        ))
+    } else {
+        None
+    };
     while rem != 0 {
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_pointer_width = "64",
+            feature = "std",
+            not(miri)
+        ))]
+        if let Some(c) = fast.as_mut() {
+            use crate::seqasm::Exit;
+            if rem > 1 && c.enter(sb.unread_total()) {
+                (c.op, c.lit, c.op_end) = (op, lit_p, op_end);
+                // Matches in this frame's own output only; the dictionary and
+                // anything before the frame are the Rust loop's.
+                c.base = (base as usize).wrapping_add(frame_start);
+                c.after = rem - 1;
+                (c.ll, c.ml, c.of) = (ll_w, ml_w, of_w);
+                c.set_reps(reps);
+                // SAFETY: `ASM` is set only by the twin that runs under a BMI2
+                // check, and `seqasm_on` checks SSSE3. `enter` made a full
+                // reader from the stream's position; the entries are these
+                // tables'; the block's reserve leaves `op_end + 64` writable;
+                // `lit_p` never passes the literals' end, with `LIT_PAD` more
+                // to read; the history starts non-zero and `resolve_offset`
+                // keeps it so.
+                #[allow(unsafe_code)]
+                let exit = unsafe { crate::seqasm::run(c) };
+                if !sb.set_unread_total(c.unread_total()) {
+                    return Err(Error::Corruption);
+                }
+                (op, lit_p) = (c.op, c.lit);
+                (ll_w, ml_w, of_w, reps) = (c.ll, c.ml, c.of, c.reps());
+                match exit {
+                    Exit::Pending => {
+                        rem = c.after;
+                        execute!(c.litlen, c.matchlen, c.offset);
+                        continue;
+                    }
+                    Exit::Corrupt => return Err(Error::Corruption),
+                    // The next one is this loop's: the last, or near the start
+                    // of the stream.
+                    Exit::Stopped => rem = c.after + 1,
+                }
+            }
+        }
         rem -= 1;
-        let ll_code = crate::fse::fse_symbol(ll_w) as usize;
+        let ll_code = crate::fse::fse_length_code(ll_w) as usize;
         // W5: `of_code` is only ever consumed as a u32 (read_bits, the shift and
         // the range test), so widen once from u8 instead of u8 -> usize -> u32.
-        let of_code = u32::from(crate::fse::fse_symbol(of_w));
-        let ml_code = crate::fse::fse_symbol(ml_w) as usize;
+        let of_code = u32::from(crate::fse::fse_nbits(of_w));
+        let ml_code = crate::fse::fse_length_code(ml_w) as usize;
         // No per-sequence range test: ALL FOUR table modes now bound their
         // symbols at build time (see `seq_table`), so `ll_code <= 35`,
         // `ml_code <= 52` and `of_code <= 31` hold by construction. This ran
@@ -1433,7 +1761,7 @@ fn decode_sequences_inner(
         if rem != 0 {
             ll_w = llv.entry_u32(fse_next(ll_w, &mut sb));
             ml_w = mlv.entry_u32(fse_next(ml_w, &mut sb));
-            of_w = ofv.entry_u32(fse_next(of_w, &mut sb));
+            of_w = ofv.entry_u32(fse_next(fse::offset_entry(of_w), &mut sb));
             sb.refill();
         }
         let litlen = ll_base + ll_add;
@@ -1484,7 +1812,7 @@ fn decode_sequences_inner(
                         let sv = sb;
                         black_box(fse_next(ll_w, &mut sb));
                         black_box(fse_next(ml_w, &mut sb));
-                        black_box(fse_next(of_w, &mut sb));
+                        black_box(fse_next(fse::offset_entry(of_w), &mut sb));
                         sb = sv;
                     }
                     4 => {
@@ -1507,10 +1835,6 @@ fn decode_sequences_inner(
             }
             refetch!();
         }
-        // COPYMATCH CUT 2 -> MEGAFUSE: the budget test now lives inside the
-        // fused fast-path predicate below; the slow arm re-derives it.
-        let need = litlen as usize + matchlen as usize;
-        let n = litlen as usize;
         #[cfg(feature = "dupladder")]
         if dup == 6 {
             for _ in 0..dup_k {
@@ -1520,220 +1844,7 @@ fn decode_sequences_inner(
             }
         }
         let offset = resolve_offset(offset_value, litlen, &mut reps)?;
-        #[cfg(feature = "dupladder")]
-        if dup == 7 {
-            publish!();
-            for _ in 0..dup_k {
-                let len = out.len();
-                let _ = copy_match(out, &mctx, offset, matchlen);
-                out.truncate(len);
-            }
-            refetch!();
-        }
-        let off = offset as usize;
-        let mlen = matchlen as usize;
-        let next_op = (op as usize).wrapping_add(need);
-        let b_ok = op_end.wrapping_sub(next_op);
-        // Where the match is read from, relative to the buffer's start.
-        let from = (op as usize)
-            .wrapping_add(n)
-            .wrapping_sub(off)
-            .wrapping_sub(base as usize);
-        // ---- THE JOINT-SEQUENCE MEGAFUSE ----------------------------------
-        // SEVEN borrow-free differences, ONE sign test, for the [79.6%, 80.4%]
-        // of sequences (`jointrate.rs`) where both copies take their 16-byte
-        // tiers. What each term retires on the fast path:
-        //   b_ok            = budget - (lit+match)   CUT 2's reject branch
-        //   16 - n                                    lit tier, half
-        //   lit_rem - 16                              lit tier, half -- and it
-        //                                             IMPLIES the input bound
-        //                                             (n <= 16 <= lit_rem), so
-        //                                             that reject's term is
-        //                                             DROPPED as redundant
-        //   32 - mlen, off - 16                       match tier: two 16-byte
-        //                                             copies, the second reading
-        //                                             what the first wrote when
-        //                                             `off < 32`. At 16 bytes
-        //                                             one sequence in five left
-        //                                             this path and mispredicted
-        //                                             (2026-12-23: +5% to +14%
-        //                                             decode on four of five
-        //                                             silesia files). REFUTED
-        //                                             beside it: literals to 32
-        //   from, win_eff - off                       CUT 5's guard with the
-        //                                             `min`/cmov DECOMPOSED
-        //                                             into two terms; `off>=16`
-        //                                             subsumes the `off >= 1`
-        //                                             wrap-guard. `from` is the
-        //                                             match source's distance
-        //                                             into the buffer, after
-        //                                             the literals: negative
-        //                                             means before its start
-        // Every magnitude is < 2^32, so the OR's sign bit is exactly "some
-        // condition failed". The slow arm below re-derives everything -- it is
-        // the pre-fuse code, verbatim, and byte-identity holds because the
-        // fused predicate is precisely the conjunction of the tests it
-        // replaces.
-        let fused = b_ok
-            | 16usize.wrapping_sub(n)
-            | lit_last.wrapping_sub(lit_p as usize)
-            | 32usize.wrapping_sub(mlen)
-            | off.wrapping_sub(16)
-            | from
-            | win_eff.wrapping_sub(off);
-        if fast_arms & ((fused as isize) >= 0) {
-            // SAFETY: `lit_rem >= 16` gives 16 readable literal bytes;
-            // `off >= 16` with `from >= 0` makes each 16-byte source end at or
-            // before where it is copied to; the block invariant gives
-            // `need + 64` writable bytes past `op`; only `n + mlen` are
-            // published.
-            #[allow(unsafe_code)]
-            unsafe {
-                #[cfg(feature = "profile")]
-                {
-                    DEC_LIT16.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                    DEC_MATCH16.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                }
-                note_band(2, mlen);
-                core::ptr::copy_nonoverlapping(lit_p, op, 16);
-                lit_p = lit_p.add(n);
-                let d = op.add(n);
-                core::ptr::copy_nonoverlapping(d.sub(off), d, 16);
-                core::ptr::copy_nonoverlapping(d.sub(off).add(16), d.add(16), 16);
-                // ONE cursor advance for both copies (WIN 12 killed the
-                // `lit_rem` update that used to sit beside it).
-                op = op.add(need);
-            }
-        } else {
-            // ---- SLOW ARM: the pre-fuse path, verbatim ------------------------
-            // D31 REFUTED: `saturating_sub` here measured **+4** and did not move
-            // the pad count -- so this subtraction was never the remaining pad in
-            // `decode_compressed_block`, and its check was already folded into the
-            // `(b_ok | l_ok) < 0` test below. Seventh and last refutation in the
-            // pad class.
-            let dst = (op as usize).wrapping_sub(base as usize);
-            let lit_off = (lit_p as usize).wrapping_sub(lit_start as usize);
-            let lit_rem = lits_len - lit_off;
-            let l_ok = lit_rem.wrapping_sub(n);
-            if ((b_ok | l_ok) as isize) < 0 {
-                return Err(if (l_ok as isize) < 0 {
-                    Error::Corruption
-                } else {
-                    bound.over
-                });
-            }
-            // WIN 4: single branch, FORCED arithmetically like WIN 5 -- the setcc
-            // form proved allocator-unstable (LLVM re-split it on a later build).
-            // `n <= 16` and `lit_rem >= 16` are both borrow-free subtractions.
-            if litcopy_arm
-                & ((((16usize.wrapping_sub(n)) | (lit_rem.wrapping_sub(16))) as isize) >= 0)
-            {
-                // SAFETY: as the fused path's literal half.
-                #[allow(unsafe_code)]
-                unsafe {
-                    #[cfg(feature = "profile")]
-                    DEC_LIT16.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                    core::ptr::copy_nonoverlapping(lit_p, op, 16);
-                    lit_p = lit_p.add(n);
-                    op = op.add(n);
-                }
-            } else {
-                // WIN 10: the fallback goes STRAIGHT to the cold rungs -- routing
-                // it back through the inline tier re-asked (and re-emitted) the
-                // exact test that just failed. The input bound above already
-                // holds, so the cold precondition (`end <= lits_len`) does too.
-                // SECTION 27: literal raw protocol first. SAFETY: `lit_rem`
-                // literals are readable (the input bound just passed); the block
-                // invariant gives `n + 64` writable bytes.
-                #[allow(unsafe_code)]
-                let raw = if litcopy_arm {
-                    unsafe { lit_cold_raw(lit_p, lit_rem, op, n) }
-                } else {
-                    None
-                };
-                match raw {
-                    Some((np, nop)) => {
-                        lit_p = np;
-                        op = nop;
-                    }
-                    None => {
-                        publish!();
-                        let mut lit_pos = lit_off;
-                        let end = lit_pos + n;
-                        if litcopy_arm {
-                            copy_literals_cold::<true>(literals, &mut lit_pos, end, n, out, dst)?;
-                        } else {
-                            copy_literals_cold::<false>(literals, &mut lit_pos, end, n, out, dst)?;
-                        }
-                        #[allow(unsafe_code)]
-                        unsafe {
-                            lit_p = literals.as_ptr().add(lit_pos);
-                        }
-                        refetch!();
-                    }
-                }
-            }
-            {
-                // WIN 1's match side: CUT 5's fused guard and the 16-byte tier on
-                // the raw cursors; everything else publishes and takes the cold
-                // monomorph, refetching `base` because the cold rungs may grow.
-                // WIN 3 folded the dict dispatch into this guard via `win_eff`.
-                let dst = (op as usize).wrapping_sub(base as usize);
-                if off.wrapping_sub(1) >= dst.min(win_eff) {
-                    if nodict {
-                        return Err(Error::Corruption);
-                    }
-                    publish!();
-                    copy_match_dict_cold(out, &mctx, offset, matchlen)?;
-                    refetch!();
-                } else {
-                    // WIN 5: ONE branch, forced arithmetically -- the `&` form still
-                    // emitted two compare-and-branch pairs here. `off >= 16` leaves
-                    // `off - 16` borrow-free; `mlen <= 16` leaves `16 - mlen`
-                    // borrow-free; both magnitudes are far below 2^63, so the OR of
-                    // the two wrapping differences is sign-negative exactly when
-                    // either condition fails. One `or`, one sign test.
-                    if wide_arm
-                        & ((((off.wrapping_sub(16)) | (16usize.wrapping_sub(mlen))) as isize) >= 0)
-                    {
-                        // SAFETY: `off >= 16` = readable + disjoint (CUT 5 proved
-                        // `off <= dst`); 16 writable bytes by the block invariant;
-                        // only `mlen <= 16` published via `dst`.
-                        #[allow(unsafe_code)]
-                        unsafe {
-                            #[cfg(feature = "profile")]
-                            DEC_MATCH16.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                            note_band(2, mlen);
-                            core::ptr::copy_nonoverlapping(op.sub(off), op, 16);
-                            op = op.add(mlen);
-                        }
-                    } else {
-                        // SECTION 27: the raw protocol first -- ~99% of cold calls
-                        // skip the publish/refetch boundary entirely. SAFETY: the
-                        // guard above proved `1 <= off <= dst`; the block invariant
-                        // gives `mlen + 64` writable bytes.
-                        #[allow(unsafe_code)]
-                        let raw = if wide_arm {
-                            unsafe { match_cold_raw(op, off, mlen) }
-                        } else {
-                            None
-                        };
-                        match raw {
-                            Some(nop) => op = nop,
-                            None => {
-                                publish!();
-                                if wide_arm {
-                                    copy_from_decoded_cold(true, true, out, dst, off, mlen)?;
-                                } else {
-                                    copy_from_decoded_cold(true, false, out, dst, off, mlen)?;
-                                }
-                                refetch!();
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        execute!(litlen, matchlen, offset);
     }
     drop(g_loop);
     // WIN 1's exit publish: the cursors return to the Vec; WIN 6's literal
@@ -1854,9 +1965,15 @@ pub(crate) fn debug_seq_codes(
         let ll_e = ll.entry(ll_s);
         let of_e = of.entry(of_s);
         let ml_e = ml.entry(ml_s);
-        let llc = ll_e.symbol;
+        let llc = ll_e.symbol & !crate::fse::SHORT;
+        // An offset entry has these two the other way round.
+        let of_e = crate::fse::FseEntry {
+            num_bits: of_e.symbol,
+            symbol: of_e.num_bits,
+            ..of_e
+        };
         let ofc = of_e.symbol;
-        let mlc = ml_e.symbol;
+        let mlc = ml_e.symbol & !crate::fse::SHORT;
         if llc > 35 || mlc > 52 || ofc > 31 {
             return Err(Error::Corruption);
         }
@@ -1967,7 +2084,7 @@ fn seq_table(
             if usize::from(sym) > max_sym {
                 return Err(Error::Corruption);
             }
-            Ok((FseTable::rle(u16::from(sym))?, 1))
+            Ok((FseTable::rle(sym, fse::Kind::of(max_sym))?, 1))
         }
         // W26: recycle the previous table's allocation for the new build.
         2 => fse::read_ncount_into(prev, src, max_sym, max_log),
@@ -2416,6 +2533,31 @@ fn pipe1_on() -> bool {
 #[inline(always)]
 fn pipe1_on() -> bool {
     false
+}
+/// The assembly sequence loop (`seqasm.rs`): 1 = on (shipping), 2 = the Rust
+/// loop alone, which is its oracle.
+#[cfg(any(test, feature = "bench-arms"))]
+static SEQASM_ARM: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(1);
+#[cfg(any(test, feature = "bench-arms"))]
+pub fn set_seqasm_arm(on: bool) {
+    SEQASM_ARM.store(
+        if on { 1 } else { 2 },
+        core::sync::atomic::Ordering::Relaxed,
+    );
+}
+#[cfg(all(
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    feature = "std",
+    not(miri)
+))]
+#[inline(always)]
+fn seqasm_on() -> bool {
+    #[cfg(any(test, feature = "bench-arms"))]
+    if SEQASM_ARM.load(core::sync::atomic::Ordering::Relaxed) != 1 {
+        return false;
+    }
+    crate::simd::has_ssse3()
 }
 /// D9 arm: history prefetch in the sequence loop.
 pub fn set_prefetch_arm(on: bool) {

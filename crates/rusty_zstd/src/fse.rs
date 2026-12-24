@@ -1,6 +1,6 @@
 //! FSE table description, build, and symbol decode (RFC 8878 section 4.1).
 
-use crate::bit::{BitFwd, BitRev};
+use crate::bit::BitRev;
 use crate::error::Error;
 
 #[cfg(feature = "alloc")]
@@ -14,10 +14,93 @@ use alloc::vec::Vec;
 #[derive(Clone, Copy, Debug)]
 #[repr(C, align(4))]
 pub(crate) struct FseEntry {
-    /// C `FSE_decode_t.newState`.
-    pub baseline: u16,
-    pub symbol: u8,
+    /// First, so it is the low byte of the packed entry: `bzhi` takes its
+    /// count from the low byte of a register and ignores the rest, and the
+    /// baseline on top comes out with one shift and no mask.
+    ///
+    /// In an OFFSET table this and `symbol` trade places ([`offset_entry`]):
+    /// there the symbol is a bit count too, and the one the sequence loop
+    /// needs first.
     pub num_bits: u8,
+    /// In the literal and match length tables with [`SHORT`] on top.
+    pub symbol: u8,
+    /// Four times C's `FSE_decode_t.newState`: the byte offset of an entry, so
+    /// that the assembly loop can add it to the table's address.
+    pub baseline_x4: u16,
+}
+
+/// Top bit of a length code's `symbol`: the length has no extra bits and fits
+/// the sequence loop's first copy (under 16 literals, at most 32 match bytes).
+/// The assembly loop tests both codes of a sequence with one instruction. A
+/// hint: a short code without it only takes the longer path.
+pub(crate) const SHORT: u8 = 0x80;
+
+/// What a table's symbols are, which decides how its entries are laid out.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kind {
+    Plain,
+    LitLen,
+    MatchLen,
+    Offset,
+}
+
+impl Kind {
+    /// By the format's highest symbol for each sequence table.
+    pub(crate) const fn of(max_symbol: usize) -> Self {
+        match max_symbol {
+            35 => Kind::LitLen,
+            52 => Kind::MatchLen,
+            31 => Kind::Offset,
+            _ => Kind::Plain,
+        }
+    }
+
+    /// `symbol` with [`SHORT`] if this table marks it.
+    const fn marked(self, symbol: u8) -> u8 {
+        let short = match self {
+            Kind::LitLen => 16,
+            Kind::MatchLen => 30,
+            Kind::Plain | Kind::Offset => 0,
+        };
+        symbol | if symbol < short { SHORT } else { 0 }
+    }
+
+    pub(crate) const fn entry(self, symbol: u8, num_bits: u8, baseline: u16) -> FseEntry {
+        let (symbol, num_bits) = match self {
+            Kind::Offset => (num_bits, symbol),
+            _ => (self.marked(symbol), num_bits),
+        };
+        FseEntry {
+            num_bits,
+            symbol,
+            baseline_x4: baseline << 2,
+        }
+    }
+}
+
+/// How far apart the format spreads neighbouring symbols.
+const fn spread_step(table_size: usize) -> usize {
+    (table_size >> 1) + (table_size >> 3) + 3
+}
+
+/// `1 / spread_step` modulo the table size, for logs 5 to 9.
+const UNSPREAD: [usize; 5] = {
+    let mut inv = [1; 5];
+    let mut i = 0;
+    while i < 5 {
+        let size = 32 << i;
+        while inv[i] * spread_step(size) % size != 1 {
+            inv[i] += 2;
+        }
+        i += 1;
+    }
+    inv
+};
+
+/// An offset table's entry in the usual byte order (and back).
+#[inline(always)]
+pub(crate) const fn offset_entry(w: u32) -> u32 {
+    w & 0xFFFF_0000 | (w & 0xFF) << 8 | w >> 8 & 0xFF
 }
 
 /// A borrowed, loop-invariant handle on a built FSE decode table: the base
@@ -52,6 +135,17 @@ pub fn take_d6_spread() -> [u64; 3] {
 }
 
 impl FseView<'_> {
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_pointer_width = "64",
+        feature = "std",
+        not(miri)
+    ))]
+    #[inline(always)]
+    pub(crate) fn as_ptr(self) -> *const FseEntry {
+        self.ptr
+    }
+
     /// Same invariant as `FseTable::entry`: the table is a non-empty power of
     /// two (both constructors guarantee it), and `mask == len - 1`, so the
     /// masked index is always in range.
@@ -66,18 +160,19 @@ impl FseView<'_> {
 
     /// WIN 2 -- one 4-byte load instead of three field loads.
     ///
-    /// `FseEntry` is `#[repr(C)]` {baseline: u16, symbol: u8, num_bits: u8} = 4
-    /// bytes, and the emitted asm reads it as THREE loads (movzwl +0, movzbl +2,
-    /// movzbl +3) -- 3 per table, 9 per sequence. Reading the whole entry as one
+    /// `FseEntry` is `#[repr(C)]` and 4 bytes, and read by its fields it is
+    /// THREE loads per table, 9 per sequence. Reading the whole entry as one
     /// `u32` and extracting in registers makes it one load.
     /// DECSEQ-II CUT 3 -- no mask. Three AND instructions per sequence (LL, ML,
     /// OF) re-proved a CONSTRUCTION invariant:
     ///
     /// * `init_state` reads `accuracy_log` bits, so `state < 2^log == len`.
-    /// * `advance_w` produces `baseline + add` where `from_norm_buf` sets
-    ///   `baseline = (ns << nb) - len` with `nb = log - highbit(ns)` and
-    ///   `ns >= 1`, `highbit(ns) <= log` ENFORCED on every entry (it rejects
-    ///   `next_state == 0` and `hb > log` outright, hostile tables included).
+    /// * `advance_w` produces `baseline + add` where `Spread::number_states`
+    ///   sets `baseline = (ns << nb) - len` with `nb = log - highbit(ns)`. It
+    ///   checks nothing per entry: `Spread::build` REFUSES counts that do not
+    ///   add up to `len`, so a symbol of count `c` has exactly the states
+    ///   `c..2 * c`, and `1 <= ns < 2 * len`: `highbit(ns) <= log`.
+    ///   (`predefined_table` does the same at compile time.)
     ///   With `ns in [2^hb, 2^(hb+1))`: `ns << nb <= 2*len - 2^nb`, so
     ///   `baseline + (2^nb - 1) <= len - 1`. Every reachable state is in range.
     /// * `rle` builds `accuracy_log == 0`, len 1: the state is 0 forever.
@@ -99,31 +194,174 @@ impl FseView<'_> {
                 *p.cast::<u32>()
             }
             // SEC-05: the packed layout below is the LITTLE-endian reading of
-            // the struct. A native load on a big-endian target puts `baseline`'s
-            // low byte where `fse_symbol` looks, and the sequence loop indexes
-            // its code tables with that byte unchecked. Pack from the fields.
+            // the struct. A native load on a big-endian target puts a byte of
+            // `baseline_x4` where `fse_symbol` looks, and the sequence loop
+            // indexes its code tables with that byte unchecked. Pack from the
+            // fields.
             #[cfg(target_endian = "big")]
             {
                 let e = *p;
-                u32::from(e.baseline) | (u32::from(e.symbol) << 16) | (u32::from(e.num_bits) << 24)
+                u32::from(e.num_bits)
+                    | (u32::from(e.symbol) << 8)
+                    | (u32::from(e.baseline_x4) << 16)
             }
         }
     }
 }
 
 /// Field extraction for the packed form (`FseView::entry_u32`). Layout is
-/// `repr(C)` little-endian: baseline in bits 0..16, symbol 16..24, nb 24..32.
+/// `repr(C)` little-endian: nb in bits 0..8, symbol 8..16, baseline 18..32.
 #[inline(always)]
 pub(crate) const fn fse_baseline(w: u32) -> u16 {
-    w as u16
+    (w >> 18) as u16
 }
 #[inline(always)]
 pub(crate) const fn fse_symbol(w: u32) -> u8 {
-    (w >> 16) as u8
+    (w >> 8) as u8
+}
+/// The code of a length table's entry, without [`SHORT`].
+#[inline(always)]
+pub(crate) const fn fse_length_code(w: u32) -> u8 {
+    fse_symbol(w) & !SHORT
 }
 #[inline(always)]
 pub(crate) const fn fse_nbits(w: u32) -> u8 {
-    (w >> 24) as u8
+    w as u8
+}
+
+/// A table on its way from counts to entries.
+///
+/// The format spreads the symbols over the states `step` apart, wrapping round.
+/// `step` is odd, so walking the states in order visits the symbols `1 / step`
+/// apart: no spread, no second pass, and no run lengths to mispredict.
+///
+/// `N` is a power of two above the highest symbol. Symbols are held as the
+/// entries store them ([`Kind::marked`]).
+struct Spread<const N: usize> {
+    /// The symbols in the order they are spread, written eight at a time.
+    order: [u8; 512 + 8],
+    /// How many of them there are.
+    common: usize,
+    /// Each symbol's next state.
+    next: [u16; N],
+    /// The "less than one" symbols, and their number.
+    rare: [u8; N],
+    low: usize,
+}
+
+impl<const N: usize> Spread<N> {
+    fn new() -> Self {
+        Self {
+            order: [0; 512 + 8],
+            common: 0,
+            next: [0; N],
+            rare: [0; N],
+            low: 0,
+        }
+    }
+
+    /// The next symbol, in rising order. The counts so far, this one included,
+    /// come to 512 at most.
+    #[inline(always)]
+    fn add(&mut self, symbol: u8, count: i32) {
+        self.next[usize::from(symbol) % N] = count.unsigned_abs() as u16;
+        self.rare[self.low % N] = symbol;
+        self.low += usize::from(count < 0);
+        let mut at = self.common;
+        self.common += count.max(0) as usize;
+        loop {
+            self.order[at..at + 8].copy_from_slice(&[symbol; 8]);
+            at += 8;
+            if at >= self.common {
+                break;
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn build(&mut self, decode: &mut Vec<FseEntry>, log: u8, kind: Kind) -> Result<(), Error> {
+        if !(5..=9).contains(&log) {
+            return Err(Error::Corruption);
+        }
+        let size = 1usize << log;
+        let mask = size - 1;
+        // FOR MEMORY SAFETY: the unchecked table loads of the sequence loops
+        // ([`FseView::entry_u32`], `seqasm.rs`) rest on this one test. Every
+        // state then gets a symbol, and a symbol of count `c` (1 for "less than
+        // one") exactly the states `c..2 * c`.
+        if self.common + self.low != size || self.low == size {
+            return Err(Error::Corruption);
+        }
+        decode.clear();
+        crate::grow::grow(decode, size)?;
+        #[cfg(feature = "profile")]
+        {
+            D6_SPREAD[0].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            if self.low == 0 {
+                D6_SPREAD[1].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                D6_SPREAD[2].fetch_add(size as u64, core::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        let back = UNSPREAD[usize::from(log) - 5];
+        if self.low != 0 {
+            // "Less than one" symbols have the top states, in turn from the
+            // last down. Leave a gap for each where the walk comes to it.
+            // Which slots are gaps is close to random: no branch on it.
+            let slot_of = |i: usize| ((mask - i) * back) & mask & 511;
+            let mut free = [1u8; 512];
+            for i in 0..self.low {
+                free[slot_of(i)] = 0;
+            }
+            let packed = self.order;
+            let mut at = 0;
+            for (slot, &free) in self.order.iter_mut().zip(&free[..size]) {
+                *slot = packed[at & 511];
+                at += usize::from(free);
+            }
+            for (i, &symbol) in self.rare.iter().take(self.low).enumerate() {
+                self.order[slot_of(i)] = symbol;
+            }
+        }
+        if kind == Kind::Offset {
+            self.number_states::<8, 0>(decode, u32::from(log), back);
+        } else {
+            self.number_states::<0, 8>(decode, u32::from(log), back);
+        }
+        Ok(())
+    }
+
+    /// Every state's entry: its symbol, and the next of that symbol's states.
+    /// The two shifts say which byte of the entry has the bit count and which
+    /// the symbol.
+    #[inline(always)]
+    fn number_states<const BITS: u32, const SYMBOL: u32>(
+        &mut self,
+        table: &mut Vec<FseEntry>,
+        log: u32,
+        back: usize,
+    ) {
+        let mask = (1usize << log) - 1;
+        let mut at = 0;
+        table.extend((0..1usize << log).map(|_| {
+            let symbol = self.order[at & 511];
+            at = (at + back) & mask;
+            let next = &mut self.next[usize::from(symbol) % N];
+            let state = u32::from(*next);
+            *next += 1;
+            // `| 1` says "not 0" without a test. The baseline, `(state << bits)
+            // - size`, is built where it goes, in the top half.
+            let bits = log - (state | 1).ilog2();
+            let w = (state << (bits + 18))
+                .wrapping_sub(1 << (log + 18))
+                .wrapping_add(bits << BITS)
+                | u32::from(symbol) << SYMBOL;
+            FseEntry {
+                num_bits: w as u8,
+                symbol: (w >> 8) as u8,
+                baseline_x4: (w >> 16) as u16,
+            }
+        }));
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -133,186 +371,41 @@ pub(crate) struct FseTable {
 }
 
 impl FseTable {
-    pub(crate) fn rle(symbol: u16) -> Result<Self, Error> {
+    pub(crate) fn rle(symbol: u8, kind: Kind) -> Result<Self, Error> {
         Ok(Self {
-            decode: crate::grow::try_to_vec(&[FseEntry {
-                baseline: 0,
-                symbol: symbol as u8,
-                num_bits: 0,
-            }])?,
+            decode: crate::grow::try_to_vec(&[kind.entry(symbol, 0, 0)])?,
             accuracy_log: 0,
         })
     }
 
-    /// W26 -- build into a RECYCLED buffer.
-    ///
-    /// W25 removed the Repeat-mode clone; Compressed mode -- **51.3% of table
-    /// selections at L3** -- still allocated a fresh `Vec<FseEntry>` per table
-    /// per block. Since `seq_table` now takes the previous table BY VALUE, its
-    /// allocation is right there: `resize` reuses the buffer whenever it is
-    /// already large enough, which it is for every block after the first at a
-    /// given accuracy log.
-    // REFUTED, recorded: `#[inline(never)]` here measured NEUTRAL (+5
-    // instructions). Unlike `select_seq_table`, this has few inline sites, so
-    // there was no duplication to remove -- LLVM had already made the call.
     #[inline(always)]
-    pub(crate) fn from_norm_into(
-        recycle: Option<Self>,
-        norm: &[i16],
-        accuracy_log: u8,
-    ) -> Result<Self, Error> {
-        match recycle {
-            Some(mut t) => {
-                Self::from_norm_buf(&mut t.decode, norm, accuracy_log)?;
-                t.accuracy_log = accuracy_log;
-                Ok(t)
-            }
-            None => Self::from_norm(norm, accuracy_log),
-        }
-    }
-
-    #[inline(always)]
-    pub(crate) fn from_norm(norm: &[i16], accuracy_log: u8) -> Result<Self, Error> {
+    pub(crate) fn from_norm(norm: &[i16], accuracy_log: u8, kind: Kind) -> Result<Self, Error> {
         let mut decode = Vec::new();
-        Self::from_norm_buf(&mut decode, norm, accuracy_log)?;
+        Self::from_norm_buf(&mut decode, norm, accuracy_log, kind)?;
         Ok(Self {
             decode,
             accuracy_log,
         })
     }
 
-    /// W26: the table build, writing into a caller-owned buffer. `resize` keeps
-    /// the existing allocation whenever it is already large enough -- which it
-    /// is for every block after the first at a given accuracy log.
+    /// The table for these counts, into a caller-owned buffer.
     fn from_norm_buf(
         decode: &mut Vec<FseEntry>,
         norm: &[i16],
         accuracy_log: u8,
+        kind: Kind,
     ) -> Result<(), Error> {
-        if !(5..=9).contains(&accuracy_log) {
+        if accuracy_log > 9 || norm.len() > 256 {
             return Err(Error::Corruption);
         }
-        let table_size = 1usize << accuracy_log;
-        decode.clear();
-        crate::grow::grow(decode, table_size)?;
-        decode.resize(
-            table_size,
-            FseEntry {
-                baseline: 0,
-                symbol: 0,
-                num_bits: 0,
-            },
-        );
-        // W27 -- `symbol_next` on the STACK, not the heap.
-        //
-        // It was `vec![0u16; norm.len().max(1)]` -- a heap allocation per table
-        // build, and the 64..127-byte size class was the single largest bucket
-        // in the decode allocation census (3,530 of 14,871). `norm.len()` is
-        // bounded: the spread loop below rejects `s > 255`, so 256 entries
-        // always suffice and the buffer fits comfortably in a frame.
-        //
-        // `n_sym` preserves the EFFECTIVE length exactly, so the
-        // `s >= symbol_next.len()` reject in the final pass keeps rejecting the
-        // same symbols it did before -- a fixed 256-long array would silently
-        // accept symbols outside the norm table.
-        let n_sym = norm.len().max(1);
-        if n_sym > 256 {
-            return Err(Error::Corruption);
-        }
-        let mut symbol_next_buf = [0u16; 256];
-        let symbol_next = &mut symbol_next_buf[..n_sym];
-        let mut high_threshold = table_size - 1;
-
-        for (s, &p) in norm.iter().enumerate() {
-            if s > 255 {
+        let mut spread = Spread::<256>::new();
+        for (s, &count) in norm.iter().enumerate() {
+            if count.max(0) as usize > (1 << accuracy_log) - spread.common {
                 return Err(Error::Corruption);
             }
-            let sym = s as u8;
-            if p == -1 {
-                if high_threshold == 0 && s > 0 {
-                    return Err(Error::Corruption);
-                }
-                // T4: `high_threshold` starts at `table_size - 1` and only
-                // decreases, and the `== 0` tests below/above stop it wrapping,
-                // so it indexes `decode` (len `table_size`) in range.
-                debug_assert!(high_threshold < decode.len());
-                #[allow(unsafe_code)]
-                unsafe {
-                    decode.get_unchecked_mut(high_threshold).symbol = sym;
-                }
-                if high_threshold == 0 {
-                    return Err(Error::Corruption);
-                }
-                high_threshold -= 1;
-                // T4: `s` indexes `norm`, and `symbol_next` is
-                // `norm.len().max(1)` long -- the `.max(1)` is what hides the
-                // relation from LLVM, since an empty `norm` never enters this
-                // loop at all.
-                debug_assert!(s < symbol_next.len());
-                #[allow(unsafe_code)]
-                unsafe {
-                    *symbol_next.get_unchecked_mut(s) = 1;
-                }
-            } else if p > 0 {
-                debug_assert!(s < symbol_next.len());
-                #[allow(unsafe_code)]
-                unsafe {
-                    *symbol_next.get_unchecked_mut(s) = p as u16;
-                }
-            }
+            spread.add(kind.marked(s as u8), count.into());
         }
-
-        let mask = table_size - 1;
-        let step = (table_size >> 1) + (table_size >> 3) + 3;
-        // D6 probe: does zstd's spread fast path condition ever hold here?
-        #[cfg(feature = "profile")]
-        {
-            D6_SPREAD[0].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-            if high_threshold == table_size - 1 {
-                D6_SPREAD[1].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                // entries the fast path would actually cover
-                D6_SPREAD[2].fetch_add(table_size as u64, core::sync::atomic::Ordering::Relaxed);
-            }
-        }
-        let mut position = 0usize;
-        for (s, &p) in norm.iter().enumerate() {
-            let sym = s as u8;
-            for _ in 0..p.max(0) {
-                // `position` is always `& mask` with `mask == table_size - 1`
-                // and `table_size` a power of two, so it is in range for
-                // `decode`.
-                debug_assert!(position < decode.len());
-                #[allow(unsafe_code)]
-                unsafe {
-                    decode.get_unchecked_mut(position).symbol = sym;
-                }
-                position = (position + step) & mask;
-                while position > high_threshold {
-                    position = (position + step) & mask;
-                }
-            }
-        }
-
-        for item in decode.iter_mut() {
-            let s = item.symbol as usize;
-            if s >= symbol_next.len() {
-                return Err(Error::Corruption);
-            }
-            let next_state = symbol_next[s];
-            symbol_next[s] = symbol_next[s].wrapping_add(1);
-            if next_state == 0 {
-                return Err(Error::Corruption);
-            }
-            let hb = 31 - (next_state as u32).leading_zeros();
-            if hb > u32::from(accuracy_log) {
-                return Err(Error::Corruption);
-            }
-            let nb = u32::from(accuracy_log) - hb;
-            item.num_bits = nb as u8;
-            item.baseline = ((u32::from(next_state) << nb) - table_size as u32) as u16;
-        }
-
-        Ok(())
+        spread.build(decode, accuracy_log, kind)
     }
 
     pub(crate) fn init_state(&self, br: &mut BitRev<'_>) -> u16 {
@@ -328,11 +421,11 @@ impl FseTable {
     /// Power-of-two DTable (or RLE len=1): mask, no Option.
     ///
     /// T4 -- SAFETY. The index is already masked by `len - 1`, so it is in range
-    /// for any non-empty power-of-two table, and both constructors give exactly
-    /// that: `rle` builds len 1, and `from_norm` builds `1 << accuracy_log`
-    /// after rejecting any log outside `5..=9`. `FseTable` is crate-private, is
-    /// not re-exported from `lib.rs`, and nothing else writes `decode`, so no
-    /// other shape can reach here.
+    /// for any non-empty power-of-two table, and every constructor gives exactly
+    /// that: `rle` builds len 1, `Spread::build` `1 << log` after rejecting any
+    /// log outside `5..=9`, and `seq_table` copies a predefined table.
+    /// `FseTable` is crate-private and nothing else writes `decode`, so no other
+    /// shape can reach here.
     ///
     /// This runs THREE TIMES PER SEQUENCE on the decode path (LL, ML and OF
     /// tables), and LLVM cannot see the mask invariant because the length is a
@@ -382,7 +475,7 @@ impl FseTable {
     pub(crate) fn advance(e: FseEntry, br: &mut BitRev<'_>) -> u16 {
         let nb = u32::from(e.num_bits);
         let add = br.read_bits(nb);
-        e.baseline.wrapping_add(add as u16)
+        (e.baseline_x4 >> 2).wrapping_add(add as u16)
     }
 
     pub(crate) fn update(&self, state: u16, br: &mut BitRev<'_>) -> Result<u16, Error> {
@@ -404,11 +497,12 @@ pub(crate) fn read_ncount(
     let mut nbuf = [0i16; 256];
     let (nlen, accuracy, consumed) = parse_ncount_into(&mut nbuf, src, max_symbol, max_log)?;
     let norm = &nbuf[..nlen];
-    let table = FseTable::from_norm(norm, accuracy)?;
+    let table = FseTable::from_norm(norm, accuracy, Kind::of(max_symbol))?;
     Ok((table, consumed))
 }
 
-/// W26: `read_ncount` that rebuilds into a recycled table allocation.
+/// `read_ncount` into the previous table's allocation, straight from the
+/// description: no array of counts in between.
 #[inline(never)]
 pub(crate) fn read_ncount_into(
     recycle: Option<FseTable>,
@@ -416,10 +510,30 @@ pub(crate) fn read_ncount_into(
     max_symbol: usize,
     max_log: u8,
 ) -> Result<(FseTable, usize), Error> {
-    let mut nbuf = [0i16; 256];
-    let (nlen, accuracy, consumed) = parse_ncount_into(&mut nbuf, src, max_symbol, max_log)?;
-    let norm = &nbuf[..nlen];
-    let table = FseTable::from_norm_into(recycle, norm, accuracy)?;
+    if max_symbol < 64 {
+        read_table::<64>(recycle, src, max_symbol, max_log)
+    } else {
+        read_table::<256>(recycle, src, max_symbol, max_log)
+    }
+}
+
+fn read_table<const N: usize>(
+    recycle: Option<FseTable>,
+    src: &[u8],
+    max_symbol: usize,
+    max_log: u8,
+) -> Result<(FseTable, usize), Error> {
+    let kind = Kind::of(max_symbol);
+    let mut spread = Spread::<N>::new();
+    let (_, accuracy_log, consumed) = parse_ncount(src, max_symbol, max_log, |s, count| {
+        spread.add(kind.marked(s as u8), count);
+    })?;
+    let mut decode = recycle.map(|t| t.decode).unwrap_or_default();
+    spread.build(&mut decode, accuracy_log, kind)?;
+    let table = FseTable {
+        decode,
+        accuracy_log,
+    };
     Ok((table, consumed))
 }
 
@@ -433,30 +547,13 @@ pub(crate) fn read_ncount_ctable(
     let mut nbuf = [0i16; 256];
     let (nlen, accuracy, consumed) = parse_ncount_into(&mut nbuf, src, max_symbol, max_log)?;
     let norm = &nbuf[..nlen];
-    let dt = FseTable::from_norm(norm, accuracy)?;
+    let dt = FseTable::from_norm(norm, accuracy, Kind::of(max_symbol))?;
     let ct = FseCTable::from_norm(norm, accuracy)?;
     Ok((dt, ct, consumed))
 }
 
-// PREMISE EXPIRED -- this carried `#[inline(always)]` "so callers compiled
-// with BMI2 (the decode twin) get this bit-reading loop in their own ISA
-// context -- the shim-trap rule". There is no such caller any more: the chain
-// is `decode_seq_header` -> `seq_table` -> `read_ncount_into` -> here, and
-// `decode_seq_header` is now `#[inline(never)]` and ISA-neutral, so this was
-// inlining three times into a BASELINE function. The other caller is
-// `dict.rs`'s dictionary load, also baseline. See the outlining note below.
-/// W28 -- `norm` filled into a caller-owned STACK buffer.
-///
-/// `parse_ncount` allocated `vec![0i16; max_symbol + 1]` per table build and
-/// returned it by value. `max_symbol` is at most 52 (ML) on the sequence path
-/// and 255 for Huffman weights, so a 256-entry array covers every case and the
-/// heap allocation disappears. Returns the filled LENGTH; the caller slices.
-///
-/// Outlined: LLVM inlined this into ALL THREE `read_ncount*` entries above (no
-/// symbol of its own in the emitted asm), and it is the bulk of each -- an RFC
-/// 8878 normalized-count parser stamped three times for a parse that runs at
-/// most three times per block (ll/of/ml) and once per dictionary table. A call
-/// is free at that rate.
+/// The counts of an RFC 8878 4.1.1 table description, into `norm`, which the
+/// caller hands over zeroed.
 #[inline(never)]
 fn parse_ncount_into(
     norm: &mut [i16; 256],
@@ -464,97 +561,95 @@ fn parse_ncount_into(
     max_symbol: usize,
     max_log: u8,
 ) -> Result<(usize, u8, usize), Error> {
+    parse_ncount(src, max_symbol, max_log, |s, count| norm[s] = count as i16)
+}
+
+/// Read an RFC 8878 4.1.1 table description. `put` gets the symbols in rising
+/// order with their counts, without those skipped as zero in a run; the counts
+/// never come to more than the table. Returns how many symbols it describes,
+/// the accuracy log and the bytes it took.
+///
+/// The bit position is the only reader state: every field is at most ten bits,
+/// so one four-byte load at the position's byte holds it. A count's width needs
+/// no state either, being the bit length of what is left to hand out.
+#[inline(always)]
+fn parse_ncount(
+    src: &[u8],
+    max_symbol: usize,
+    max_log: u8,
+    mut put: impl FnMut(usize, i32),
+) -> Result<(usize, u8, usize), Error> {
     if src.is_empty() {
         return Err(Error::Corruption);
     }
-    let mut tmp = [0u8; 256];
-    let n = src.len().min(tmp.len());
-    tmp[..n].copy_from_slice(&src[..n]);
-    let padded = n.max(8);
-    let mut bits = BitFwd::new(&tmp[..padded]);
+    // A description shorter than eight bytes reads on into zeros up to there.
+    let mut pad = [0u8; 8];
+    let bytes = if src.len() >= 8 {
+        &src[..src.len().min(256)]
+    } else {
+        pad[..src.len()].copy_from_slice(src);
+        &pad[..]
+    };
+    let (end, last) = (bytes.len() * 8, bytes.len() - 4);
+    // For `pos < end`. The bits from `pos` on, at least 25 or up to `end`.
+    let at = |pos: usize| {
+        let i = (pos / 8).min(last);
+        crate::simd::load_u32_le(bytes, i) >> (pos - 8 * i)
+    };
 
-    let accuracy = bits.get(4)? as u8 + 5;
-    if accuracy < 5 || accuracy > max_log {
+    let accuracy = (at(0) & 15) as u8 + 5;
+    if accuracy > max_log {
         return Err(Error::Corruption);
     }
-    let mut remaining = (1i32 << accuracy) + 1;
-    let mut threshold = 1i32 << accuracy;
-    let mut nb_bits = accuracy as u32 + 1;
-    if max_symbol + 1 > 256 {
-        return Err(Error::Corruption);
-    }
-    let norm = &mut norm[..max_symbol + 1];
-    norm.fill(0);
-    let mut charnum = 0usize;
-    let mut previous0 = false;
-
+    let mut pos = 4usize;
+    let mut left = (1u32 << accuracy) + 1;
+    let mut symbol = 0usize;
+    // Every pass starts with `left > 1` and `symbol <= max_symbol`.
     loop {
-        if previous0 {
-            let mut extra = 0usize;
+        // Values below `spare` take one bit less than the others.
+        let width = 32 - left.leading_zeros();
+        let half = 1u32 << (width - 1);
+        let spare = 2 * half - 1 - left;
+        if pos + width as usize > end {
+            return Err(Error::Corruption);
+        }
+        let v = at(pos);
+        let low = v & (half - 1);
+        let high = v & (2 * half - 1);
+        let high = if high >= half { high - spare } else { high };
+        let short = low < spare;
+        pos += width as usize - usize::from(short);
+        let count = (if short { low } else { high }) as i32 - 1;
+        put(symbol, count);
+        symbol += 1;
+        // At most `left - 1`: `high - spare` is `left` at most, and `low` is
+        // below `half`, so `left` stays 1 or more.
+        left -= count.unsigned_abs();
+        if left <= 1 || symbol > max_symbol {
+            break;
+        }
+        if count == 0 {
+            // How many more zeros: two bits at a time, 3 meaning "and more".
             loop {
-                let r = bits.get(2)? as usize;
-                extra += r;
-                if r < 3 {
+                if pos + 2 > end {
+                    return Err(Error::Corruption);
+                }
+                let more = at(pos) & 3;
+                pos += 2;
+                symbol += more as usize;
+                if more < 3 {
                     break;
                 }
             }
-            charnum += extra;
-            if charnum > max_symbol {
+            if symbol > max_symbol {
                 return Err(Error::Corruption);
             }
-            previous0 = false;
-            continue;
-        }
-        if remaining <= 1 {
-            break;
-        }
-        let max = (2 * threshold - 1) - remaining;
-        let peek_n = nb_bits;
-        let v = bits.peek(peek_n)?;
-        let low_mask = (threshold as u32).wrapping_sub(1);
-        let count = if (v & low_mask) < max as u32 {
-            bits.get(nb_bits - 1)?;
-            (v & low_mask) as i32
-        } else {
-            bits.get(nb_bits)?;
-            let mut c = (v & ((threshold as u32) * 2 - 1)) as i32;
-            if c >= threshold {
-                c -= max;
-            }
-            c
-        };
-
-        let count = count - 1;
-        if count >= 0 {
-            remaining -= count;
-        } else {
-            remaining += count;
-        }
-        if charnum > max_symbol {
-            return Err(Error::Corruption);
-        }
-        norm[charnum] = count as i16;
-        charnum += 1;
-        previous0 = count == 0;
-        if remaining < threshold {
-            if remaining <= 1 {
-                break;
-            }
-            nb_bits = 32 - (remaining as u32).leading_zeros();
-            threshold = 1 << (nb_bits - 1);
-        }
-        if charnum > max_symbol {
-            break;
         }
     }
-    if remaining != 1 {
+    if left != 1 {
         return Err(Error::Corruption);
     }
-    // W28: return the USED length; the caller slices the stack buffer, which is
-    // exactly what `norm.truncate(used)` did to the heap Vec.
-    let used = charnum.max(1);
-    let consumed = bits.bytes_consumed().min(src.len());
-    Ok((used, accuracy, consumed))
+    Ok((symbol, accuracy, pos.div_ceil(8).min(src.len())))
 }
 
 pub(crate) const DEFAULT_LL_NORM: [i16; 36] = [
@@ -579,18 +674,18 @@ pub(crate) const DEFAULT_OF_NORM: [i16; 29] = [
 /// already caches its side (`default_ctable_cached`); this is the decoder's
 /// half, and `const` makes it free on every target, `no_std` included.
 /// `default_ll`/`_ml`/`_of` (the runtime build) stay as the test oracle.
-pub(crate) static PREDEF_LL: [FseEntry; 64] = predefined_table(&DEFAULT_LL_NORM, 6);
-pub(crate) static PREDEF_ML: [FseEntry; 64] = predefined_table(&DEFAULT_ML_NORM, 6);
-pub(crate) static PREDEF_OF: [FseEntry; 32] = predefined_table(&DEFAULT_OF_NORM, 5);
+pub(crate) static PREDEF_LL: [FseEntry; 64] = predefined_table(&DEFAULT_LL_NORM, 6, Kind::LitLen);
+pub(crate) static PREDEF_ML: [FseEntry; 64] = predefined_table(&DEFAULT_ML_NORM, 6, Kind::MatchLen);
+pub(crate) static PREDEF_OF: [FseEntry; 32] = predefined_table(&DEFAULT_OF_NORM, 5, Kind::Offset);
 
 /// `FseTable::from_norm_buf`, as a `const fn` for the three RFC tables: the
 /// same spread, the same `(next_state, nb, baseline)` derivation. Any input it
 /// would reject is a compile error here, and `predefined_tables_match_runtime_build`
 /// holds it against the runtime build entry for entry.
-const fn predefined_table<const N: usize>(norm: &[i16], log: u8) -> [FseEntry; N] {
+const fn predefined_table<const N: usize>(norm: &[i16], log: u8, kind: Kind) -> [FseEntry; N] {
     assert!(N == 1 << log && norm.len() <= 64);
     let mut t = [FseEntry {
-        baseline: 0,
+        baseline_x4: 0,
         symbol: 0,
         num_bits: 0,
     }; N];
@@ -625,14 +720,13 @@ const fn predefined_table<const N: usize>(norm: &[i16], log: u8) -> [FseEntry; N
     }
     let mut u = 0;
     while u < N {
-        let sym = t[u].symbol as usize;
-        let ns = next[sym];
-        next[sym] += 1;
+        let sym = t[u].symbol;
+        let ns = next[sym as usize];
+        next[sym as usize] += 1;
         assert!(ns != 0);
         let hb = 15 - ns.leading_zeros();
         let nb = log as u32 - hb;
-        t[u].num_bits = nb as u8;
-        t[u].baseline = (((ns as u32) << nb) - N as u32) as u16;
+        t[u] = kind.entry(sym, nb as u8, (((ns as u32) << nb) - N as u32) as u16);
         u += 1;
     }
     t
@@ -640,17 +734,17 @@ const fn predefined_table<const N: usize>(norm: &[i16], log: u8) -> [FseEntry; N
 
 #[cfg(test)]
 pub(crate) fn default_ll() -> Result<FseTable, Error> {
-    FseTable::from_norm(&DEFAULT_LL_NORM, 6)
+    FseTable::from_norm(&DEFAULT_LL_NORM, 6, Kind::LitLen)
 }
 
 #[cfg(test)]
 pub(crate) fn default_ml() -> Result<FseTable, Error> {
-    FseTable::from_norm(&DEFAULT_ML_NORM, 6)
+    FseTable::from_norm(&DEFAULT_ML_NORM, 6, Kind::MatchLen)
 }
 
 #[cfg(test)]
 pub(crate) fn default_of() -> Result<FseTable, Error> {
-    FseTable::from_norm(&DEFAULT_OF_NORM, 5)
+    FseTable::from_norm(&DEFAULT_OF_NORM, 5, Kind::Offset)
 }
 
 /// One CTable symbol slot (`deltaNbBits` + `deltaFindState`).
@@ -1833,7 +1927,7 @@ mod tests {
     #[test]
     fn entry_u32_packs_the_fields() {
         let e = FseEntry {
-            baseline: 0x1234,
+            baseline_x4: 0x1234 << 2,
             symbol: 0x23,
             num_bits: 7,
         };
@@ -1860,8 +1954,8 @@ mod tests {
             assert_eq!(1usize << want.accuracy_log, got.len());
             for (i, (g, w)) in got.iter().zip(&want.decode).enumerate() {
                 assert_eq!(
-                    (g.baseline, g.symbol, g.num_bits),
-                    (w.baseline, w.symbol, w.num_bits),
+                    (g.baseline_x4, g.symbol, g.num_bits),
+                    (w.baseline_x4, w.symbol, w.num_bits),
                     "entry {i}"
                 );
             }
@@ -1874,12 +1968,12 @@ mod tests {
         assert_eq!(t.accuracy_log, 6);
         assert_eq!(t.decode.len(), 64);
         // RFC 8878 Appendix A.1 (skip the duplicated header row).
-        assert_eq!(t.decode[0].symbol, 0);
+        assert_eq!(t.decode[0].symbol & !SHORT, 0);
         assert_eq!(t.decode[0].num_bits, 4);
-        assert_eq!(t.decode[0].baseline, 0);
-        assert_eq!(t.decode[1].symbol, 0);
+        assert_eq!(t.decode[0].baseline_x4, 0);
+        assert_eq!(t.decode[1].symbol & !SHORT, 0);
         assert_eq!(t.decode[1].num_bits, 4);
-        assert_eq!(t.decode[1].baseline, 16);
+        assert_eq!(t.decode[1].baseline_x4, 4 * 16);
         assert_eq!(t.decode[63].symbol, 32);
         assert_eq!(t.decode[63].num_bits, 6);
         assert_eq!(
@@ -1900,7 +1994,7 @@ mod tests {
         );
         assert_eq!(t.accuracy_log, 6);
         assert_eq!(t.decode.len(), 64);
-        assert_eq!(t.decode[0].symbol, 0);
+        assert_eq!(t.decode[0].symbol & !SHORT, 0);
     }
 
     #[test]
@@ -1927,7 +2021,7 @@ mod tests {
         let mut ds = dt.init_state(&mut br);
         let mut out = Vec::new();
         for i in 0..syms.len() {
-            out.push(dt.peek_symbol(ds).unwrap() as u8);
+            out.push(dt.peek_symbol(ds).unwrap() as u8 & !SHORT);
             if i + 1 != syms.len() {
                 ds = dt.update(ds, &mut br).unwrap();
             }
@@ -1935,15 +2029,265 @@ mod tests {
         assert_eq!(out, syms);
     }
 
+    /// The parser one bit at a time, in the RFC's order and with its state.
+    fn parse_as_the_format_tells_it(
+        src: &[u8],
+        max_symbol: usize,
+        max_log: u8,
+    ) -> Option<(Vec<i16>, u8, usize)> {
+        let mut bytes = src[..src.len().min(256)].to_vec();
+        bytes.resize(bytes.len().max(8), 0);
+        let peek = |pos: usize, n: usize| {
+            (pos + n <= bytes.len() * 8).then(|| {
+                (0..n).fold(0i32, |v, i| {
+                    let b = pos + i;
+                    v | i32::from(bytes[b / 8] >> (b % 8) & 1) << i
+                })
+            })
+        };
+        if src.is_empty() {
+            return None;
+        }
+        let log = peek(0, 4)? as u8 + 5;
+        if log > max_log {
+            return None;
+        }
+        let (mut norm, mut pos) = (Vec::new(), 4);
+        let (mut remaining, mut threshold) = ((1i32 << log) + 1, 1i32 << log);
+        let mut bits = log as usize + 1;
+        while remaining > 1 && norm.len() <= max_symbol {
+            let max = 2 * threshold - 1 - remaining;
+            let v = peek(pos, bits)?;
+            let count = if v & (threshold - 1) < max {
+                pos += bits - 1;
+                v & (threshold - 1)
+            } else {
+                pos += bits;
+                if v >= threshold {
+                    v - max
+                } else {
+                    v
+                }
+            } - 1;
+            remaining -= count.abs();
+            norm.push(count as i16);
+            while remaining < threshold && threshold > 1 {
+                threshold /= 2;
+                bits -= 1;
+            }
+            if count == 0 && norm.len() <= max_symbol {
+                loop {
+                    let more = peek(pos, 2)?;
+                    pos += 2;
+                    norm.extend((0..more).map(|_| 0i16));
+                    if more < 3 {
+                        break;
+                    }
+                }
+                if norm.len() > max_symbol {
+                    return None;
+                }
+            }
+        }
+        (remaining == 1).then(|| (norm, log, pos.div_ceil(8).min(src.len())))
+    }
+
+    #[test]
+    fn table_descriptions_parse_as_the_format_says() {
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let (mut good, mut bad) = (0, 0);
+        for round in 0..200_000 {
+            let len = match round % 4 {
+                0 => 1 + next() as usize % 8,
+                1 => 250 + next() as usize % 20,
+                _ => 1 + next() as usize % 60,
+            };
+            // Runs of zeros and of ones, so that every kind of field comes up.
+            let mut src: Vec<u8> = (0..len)
+                .map(|_| match next() % 8 {
+                    0 => 0,
+                    1 => 0xFF,
+                    _ => next() as u8,
+                })
+                .collect();
+            let (max_symbol, max_log) = [(35, 9), (52, 9), (31, 8), (255, 6)][next() as usize % 4];
+            if round % 8 != 0 {
+                src[0] = src[0] & 0xF0 | (next() % (u64::from(max_log) - 4)) as u8;
+            }
+            let mut norm = [0i16; 256];
+            let new = parse_ncount_into(&mut norm, &src, max_symbol, max_log);
+            match parse_as_the_format_tells_it(&src, max_symbol, max_log) {
+                Some((want, log, used)) => {
+                    assert_eq!(new, Ok((want.len(), log, used)), "{src:?}");
+                    assert_eq!(norm[..want.len()], want[..], "{src:?}");
+                    good += 1;
+                }
+                None => {
+                    assert_eq!(new, Err(Error::Corruption), "{src:?}");
+                    bad += 1;
+                }
+            }
+        }
+        assert!(good > 10_000 && bad > 10_000, "{good} good, {bad} bad");
+    }
+
+    /// The builder as RFC 8878 4.1.1 describes it: spread, then number.
+    fn build_as_the_format_tells_it(
+        decode: &mut Vec<FseEntry>,
+        norm: &[i16],
+        accuracy_log: u8,
+        kind: Kind,
+    ) -> Result<(), Error> {
+        if !(5..=9).contains(&accuracy_log) {
+            return Err(Error::Corruption);
+        }
+        let table_size = 1usize << accuracy_log;
+        decode.clear();
+        crate::grow::grow(decode, table_size)?;
+        decode.resize(
+            table_size,
+            FseEntry {
+                baseline_x4: 0,
+                symbol: 0,
+                num_bits: 0,
+            },
+        );
+        // Indexed by the symbol BYTE as written ([`SHORT`] included). A symbol
+        // outside the norm counts from 0 and is rejected in the final pass.
+        if norm.len() > 256 {
+            return Err(Error::Corruption);
+        }
+        let mut symbol_next = [0u16; 256];
+        let mut high_threshold = table_size - 1;
+
+        for (s, &p) in norm.iter().enumerate() {
+            let sym = kind.marked(s as u8);
+            if p == -1 {
+                decode[high_threshold].symbol = sym;
+                if high_threshold == 0 {
+                    return Err(Error::Corruption);
+                }
+                high_threshold -= 1;
+                symbol_next[usize::from(sym)] = 1;
+            } else if p > 0 {
+                symbol_next[usize::from(sym)] = p as u16;
+            }
+        }
+
+        let mask = table_size - 1;
+        let step = (table_size >> 1) + (table_size >> 3) + 3;
+        let mut position = 0usize;
+        for (s, &p) in norm.iter().enumerate() {
+            let sym = kind.marked(s as u8);
+            for _ in 0..p.max(0) {
+                decode[position].symbol = sym;
+                position = (position + step) & mask;
+                while position > high_threshold {
+                    position = (position + step) & mask;
+                }
+            }
+        }
+
+        for item in decode.iter_mut() {
+            let next = &mut symbol_next[usize::from(item.symbol)];
+            let next_state = *next;
+            *next = next_state.wrapping_add(1);
+            if next_state == 0 {
+                return Err(Error::Corruption);
+            }
+            let hb = 31 - (next_state as u32).leading_zeros();
+            if hb > u32::from(accuracy_log) {
+                return Err(Error::Corruption);
+            }
+            let nb = u32::from(accuracy_log) - hb;
+            let baseline = ((u32::from(next_state) << nb) - table_size as u32) as u16;
+            // `entry` marks a short code again, which changes nothing.
+            *item = kind.entry(item.symbol, nb as u8, baseline);
+        }
+
+        Ok(())
+    }
+
+    /// Every log and kind, with and without "less than one" symbols, and
+    /// counts that do not add up.
+    #[test]
+    fn one_pass_build_matches_the_spread() {
+        let mut x = 0x2545_F491_4F6C_DD1Du64;
+        let mut below = |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % n as u64) as usize
+        };
+        let (mut good, mut bad) = (0, 0);
+        for round in 0..6_000 {
+            let log = 5 + below(5) as u8;
+            let kinds = [
+                (Kind::LitLen, 36),
+                (Kind::MatchLen, 53),
+                (Kind::Offset, 32),
+                (Kind::Plain, 256),
+            ];
+            let (kind, symbols) = kinds[below(4)];
+            let mut norm = vec![0i16; 1 + below(symbols)];
+            let (mut left, few) = (1i32 << log, 1 + below(40));
+            while left > 0 {
+                let s = below(norm.len());
+                if norm[s] == 0 && round % 3 != 0 && below(3) == 0 {
+                    norm[s] = -1;
+                    left -= 1;
+                } else if norm[s] >= 0 {
+                    let n = (1 + below(1 + (1 << log) / few) as i32).min(left);
+                    norm[s] += n as i16;
+                    left -= n;
+                } else if norm.iter().all(|&p| p < 0) {
+                    break;
+                }
+            }
+            if round % 16 == 0 {
+                let s = below(norm.len());
+                norm[s] += 1 + below(3) as i16;
+            }
+            let (mut a, mut b) = (Vec::new(), Vec::new());
+            let sum: i32 = norm.iter().map(|&p| i32::from(p).abs()).sum();
+            let new = FseTable::from_norm_buf(&mut a, &norm, log, kind);
+            if sum != 1 << log {
+                assert!(new.is_err(), "{norm:?}");
+                bad += 1;
+                continue;
+            }
+            let old = build_as_the_format_tells_it(&mut b, &norm, log, kind);
+            assert_eq!(new.is_ok(), old.is_ok(), "log {log} {norm:?}");
+            let bytes = |t: &[FseEntry]| -> Vec<(u8, u8, u16)> {
+                t.iter()
+                    .map(|e| (e.num_bits, e.symbol, e.baseline_x4))
+                    .collect()
+            };
+            if new.is_ok() {
+                assert_eq!(bytes(&a), bytes(&b), "log {log} {norm:?}");
+                good += 1;
+            }
+        }
+        assert!(good > 4_000 && bad > 100, "{good} {bad}");
+    }
+
     #[test]
     fn ncount_roundtrip_default_of() {
         let bytes = write_ncount(&DEFAULT_OF_NORM, 5).unwrap();
         let (t, _) = read_ncount(&bytes, 31, 8).unwrap();
         assert_eq!(t.accuracy_log, 5);
-        assert_eq!(t.decode[0].symbol, 0);
+        // An offset entry: the code is in the first byte.
+        assert_eq!(t.decode[0].num_bits, 0);
     }
 
     fn assert_init_state2_matches_dtable(ct: &FseCTable, dt: &FseTable, max_sym: usize) {
+        let offsets = max_sym == 28;
         for s in 0..=max_sym {
             if !ct.can_encode_symbol(s) {
                 continue;
@@ -1954,7 +2298,12 @@ mod tests {
             let stream = bits.close();
             let mut br = crate::bit::BitRev::new(&stream).unwrap();
             let ds = dt.init_state(&mut br);
-            let got = dt.peek_symbol(ds).unwrap() as usize;
+            let e = dt.entry(ds);
+            let got = usize::from(if offsets {
+                e.num_bits
+            } else {
+                e.symbol & !SHORT
+            });
             assert_eq!(
                 got, s,
                 "init_state2({s}) peeks as {got} table_log={}",
@@ -2048,7 +2397,7 @@ mod tests {
         let mut ds = dt.init_state(&mut br);
         let mut out = Vec::new();
         for i in 0..syms.len() {
-            out.push(dt.peek_symbol(ds).unwrap() as u8);
+            out.push(dt.peek_symbol(ds).unwrap() as u8 & !SHORT);
             if i + 1 != syms.len() {
                 ds = dt.update(ds, &mut br).unwrap();
             }

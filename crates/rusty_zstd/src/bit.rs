@@ -378,6 +378,41 @@ impl<'a> SeqBits<'a> {
         (self.word >> (self.avail as u32 & 63)) as u32 & ((1u32 << n) - 1)
     }
 
+    /// Unread bits in the whole stream, or below 0 past its start.
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_pointer_width = "64",
+        feature = "std",
+        not(miri)
+    ))]
+    #[inline(always)]
+    pub(crate) fn unread_total(&self) -> isize {
+        let at = (self.ip as usize).wrapping_sub(self.src.as_ptr() as usize);
+        8 * at as isize + self.avail as isize
+    }
+
+    /// Go to where `bits` are unread, no more than now; `false` if that is past
+    /// the start. The stream has at least 8 bytes.
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_pointer_width = "64",
+        feature = "std",
+        not(miri)
+    ))]
+    #[inline(always)]
+    pub(crate) fn set_unread_total(&mut self, bits: isize) -> bool {
+        debug_assert!(self.src.len() >= 8 && bits <= self.unread_total());
+        if bits < 0 {
+            return false;
+        }
+        let bits = bits as usize;
+        let at = (bits >> 3).saturating_sub(7);
+        self.ip = self.src.as_ptr().wrapping_add(at);
+        self.avail = (bits - 8 * at) as i32;
+        self.word = crate::simd::load_u64_le(self.src, at);
+        true
+    }
+
     /// Unread bits in the word; negative once the stream was overrun.
     #[inline(always)]
     pub(crate) fn avail(&self) -> i32 {
@@ -467,14 +502,6 @@ fn shl64(v: u64, n: u32) -> u64 {
         0
     } else {
         v << n
-    }
-}
-
-fn ones(n: u32) -> u32 {
-    if n >= 32 {
-        u32::MAX
-    } else {
-        (1u32 << n).wrapping_sub(1)
     }
 }
 
@@ -578,85 +605,6 @@ impl BitCStream {
             self.buf.push(self.container as u8);
         }
         self.buf
-    }
-}
-
-/// Forward little-endian bit reader (FSE NCount / Huffman header weights).
-pub(crate) struct BitFwd<'a> {
-    src: &'a [u8],
-    pos: usize,
-    buf: u64,
-    nbits: u32,
-    bits_read: u32,
-}
-
-impl<'a> BitFwd<'a> {
-    pub(crate) fn new(src: &'a [u8]) -> Self {
-        Self {
-            src,
-            pos: 0,
-            buf: 0,
-            nbits: 0,
-            bits_read: 0,
-        }
-    }
-
-    fn refill(&mut self) {
-        // FIXED-WIDTH REFILL. The loop below adds ONE bounds-checked byte per
-        // iteration, up to eight per `peek`, and `peek` runs once per symbol of
-        // every FSE ncount header. When eight bytes are readable, the same
-        // bytes can be taken in one unaligned load.
-        //
-        // Byte-identical by algebra: the loop ORs `src[pos+i] << (nbits + 8i)`
-        // for `i in 0..k`, and that IS the k-byte little-endian word shifted
-        // left by `nbits`. `k` is exactly the number of iterations the loop
-        // would run -- `nbits` climbs by 8 while it is `<= 56`.
-        if self.nbits <= 56 && self.pos + 8 <= self.src.len() {
-            let k = (56 - self.nbits) / 8 + 1;
-            let word = crate::simd::load_u64_le(self.src, self.pos);
-            // `k == 8` only when `nbits == 0`, and `1u64 << 64` would overflow.
-            let masked = if k >= 8 {
-                word
-            } else {
-                word & ((1u64 << (k * 8)) - 1)
-            };
-            self.buf |= masked << self.nbits;
-            self.nbits += k * 8;
-            self.pos += k as usize;
-            debug_assert!(self.nbits <= 64);
-            return;
-        }
-        // Tail: fewer than eight bytes left. One byte at a time, as before.
-        while self.nbits <= 56 && self.pos < self.src.len() {
-            self.buf |= u64::from(self.src[self.pos]) << self.nbits;
-            self.nbits += 8;
-            self.pos += 1;
-        }
-    }
-
-    pub(crate) fn peek(&mut self, n: u32) -> Result<u32, Error> {
-        if n == 0 {
-            return Ok(0);
-        }
-        self.refill();
-        if n > self.nbits {
-            return Err(Error::Corruption);
-        }
-        Ok((self.buf as u32) & ones(n))
-    }
-
-    #[inline(always)]
-    pub(crate) fn get(&mut self, n: u32) -> Result<u32, Error> {
-        let v = self.peek(n)?;
-        self.buf >>= n;
-        self.nbits -= n;
-        self.bits_read += n;
-        Ok(v)
-    }
-
-    /// Bytes consumed, rounded up to a whole byte.
-    pub(crate) fn bytes_consumed(&self) -> usize {
-        (self.bits_read.div_ceil(8)) as usize
     }
 }
 

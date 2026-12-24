@@ -781,6 +781,19 @@ pub(crate) fn has_avx2() -> bool {
     }
 }
 
+/// For the assembly sequence loop's one `pshufb`. Asked once a block, so the
+/// standard library's own cache will do.
+#[cfg(all(
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    feature = "std",
+    not(miri)
+))]
+#[inline(always)]
+pub(crate) fn has_ssse3() -> bool {
+    is_x86_feature_detected!("ssse3")
+}
+
 #[inline(always)]
 pub(crate) fn has_bmi2() -> bool {
     // Same cold-outline shape as `has_avx2` -- see the comment there.

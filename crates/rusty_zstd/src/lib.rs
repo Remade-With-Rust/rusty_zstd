@@ -164,6 +164,14 @@ mod rowfind;
 mod scratch;
 #[cfg(feature = "alloc")]
 mod seekable;
+#[cfg(all(
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    feature = "std",
+    not(miri)
+))]
+#[allow(unsafe_code)]
+mod seqasm;
 /// Runtime-dispatched AVX2/NEON kernels; callers stay safe. Scalar twins
 /// remain the oracle and the fallback. Not the only `unsafe` in the crate:
 /// `tools/unsafe_census.py` counts every site per module.
@@ -321,7 +329,7 @@ pub use compressed::{set_dup_arm, set_dup_k};
 #[cfg(feature = "bench-arms")]
 pub use compressed::{
     set_litcopy_arm, set_lut_arm, set_matchcopy_arm, set_pipe1_arm, set_pipeline_arm,
-    set_prefetch_arm, set_seqcheck_arm, set_seqloop_avx2_arm,
+    set_prefetch_arm, set_seqasm_arm, set_seqcheck_arm, set_seqloop_avx2_arm,
 };
 #[doc(hidden)]
 #[cfg(feature = "profile")]
