@@ -4,9 +4,11 @@
 //! Regenerated_Size. Each of the first three streams decodes
 //! `(Regenerated_Size + 3) / 4` bytes, and the fourth decodes the rest, "which
 //! may be up to 3 bytes smaller". So the fourth segment is EMPTY when
-//! Regenerated_Size is 6 or 9, and its stream must then hold no symbol. The
-//! format also requires "a minimum of 6 bytes ... for the 4 streams mode", so
-//! 4-stream sections of fewer than 6 literals are corrupt.
+//! Regenerated_Size is 6 or 9, and its stream must then hold no symbol.
+//! facebook/zstd's format document (`doc/zstd_compression_format.md`, from
+//! 0.3.8) also requires "a minimum of 6 bytes ... for the 4 streams mode", so
+//! 4-stream sections of fewer than 6 literals are corrupt. RFC 8878 states no
+//! minimum (its sizes run from 0); libzstd follows the document.
 //!
 //! The frames are built here from the RFC alone: one compressed block, no
 //! sequences, and a two-symbol Huffman tree in direct representation ('@' and
@@ -227,7 +229,7 @@ fn cases(primed: bool) -> Vec<Case> {
                 ],
             ),
         ),
-        // Below the format's 6-literal minimum for four streams.
+        // Below the format document's 6-literal minimum for four streams.
         corrupt(
             "r4 = 1+1+1+1",
             frame(

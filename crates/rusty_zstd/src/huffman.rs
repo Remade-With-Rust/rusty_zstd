@@ -2646,6 +2646,10 @@ pub(crate) fn ctable_from_weights(weights: &[u8]) -> Result<HuffCTable, Error> {
 /// That is the same code a decode table built from these weights assigns, at
 /// `first slot >> (huff_log - nbits)`, without building one.
 ///
+/// It is the canonical code of RFC 1951 section 3.2.2 (`next_code`) taken from
+/// the other end: DEFLATE starts at its shortest codes and adds a bit at each
+/// longer length, zstd starts at its longest and drops one.
+///
 /// Complete means `sum 2^(huff_log - nbits) == 2^huff_log`. It is also what a
 /// Huffman_Tree_Description requires of the weights it states plus the one it
 /// implies, so an incomplete code here cannot be written as stated anyway.
