@@ -6,6 +6,27 @@ based on [Keep a Changelog](https://keepachangelog.com/); this project uses
 
 ## [Unreleased]
 
+### Released -- 0.5.3 (2026-12-23): decoding on small heaps (#43)
+
+Reported by [@rickeyski](https://github.com/rickeyski), from an ESP32.
+
+- Every allocation on the decode path is fallible (`src/grow.rs`); one that
+  fails is `Error::ContentSizeTooLarge`. `tests/alloc_failure.rs` refuses each
+  in turn; 0.5.2 aborts on it. A dedicated `AllocationFailed` variant waits
+  for the next breaking release: `Error` is exhaustive.
+- A block's reserve and sequence budget are bounded by the room left in the
+  frame or the caller's limit (`BlockBound`), not only by Block_Maximum_Size:
+  64 KiB of undeclared JSON needs 89 KiB of heap, was 153 KiB.
+- `decompress_with_limit` could reserve 64 MiB for an 806-byte frame under a
+  200 KB limit: the first-block size guess ignored the limit. Also reported by
+  rickeyski, by email.
+- The old reserve also reallocated the whole output when a frame's last block
+  was short: xml, samba and mozilla decode 20-22% faster one-shot, at half the
+  capacity.
+- Still open: the streaming decoder's footprint. It no longer panics, but needs
+  up to 169 KiB for that same 64 KiB.
+- rusty_alloc 2.7.1, thoth 0.4.0.
+
 ### Released -- 0.5.2 (2026-12-09): a `zstd` compat shim, rusty_alloc 2.7.0
 
 - `compat/zstd` (unpublished): `[patch.crates-io] zstd = { git = ..., tag =

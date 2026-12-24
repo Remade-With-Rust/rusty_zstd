@@ -7,6 +7,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.3](https://github.com/Remade-With-Rust/rusty_zstd/compare/rusty_zstd-v0.5.2...rusty_zstd-v0.5.3) - 2026-12-23
+
+Decoding on small heaps. Everything here starts from
+[#43](https://github.com/Remade-With-Rust/rusty_zstd/issues/43), reported by
+[@rickeyski](https://github.com/rickeyski) from an ESP32 with the failing
+sizes, the inputs and the missing documentation all named. Thank you.
+Compressed output, and decoded output for every frame that decoded before, are
+byte-identical to 0.5.2.
+
+### Fixed
+
+- *(decode)* a failed allocation returns `Error::ContentSizeTooLarge` instead
+  of panicking, in the one-shot and streaming decoders and
+  `Dictionary::from_bytes` for raw dictionaries. A test refuses every
+  allocation in turn, with and without `std` (#43, reported by @rickeyski)
+- *(decode)* a compressed block no longer reserves the format's 128 KiB maximum
+  when the frame or the caller's limit has less room left. The reporter's
+  frame, 64 KiB of JSON with a 128 KiB window, now decodes on a 128 KiB heap;
+  it needs 89 KiB, down from 153 KiB (#43, reported by @rickeyski)
+- *(decode)* `decompress_with_limit` could reserve up to 64 MiB whatever the
+  limit. For a frame that does not declare its size, the output was
+  extrapolated from the first block's ratio, and the limit was not consulted:
+  an 806-byte message with a 200 KB limit reserved 64 MiB. **Services that
+  decode untrusted input with a limit should upgrade** (reported privately by
+  @rickeyski)
+
+### Performance
+
+- *(decode)* the same oversized reserve made a frame whose last block was short
+  reallocate and copy its whole output, and return it in a buffer twice the
+  size. One-shot decode of silesia's xml, samba and mozilla (first 8 MiB, L3)
+  is 20-22% faster and returns half the capacity; other inputs and streaming
+  are unchanged within noise
+
+### Changed
+
+- *(docs)* the README says how much heap decoding needs (#43)
+- *(alloc)* the CLI, bench and ESP32-S3 firmware move to rusty_alloc 2.7.1 (was
+  2.7.0), and the CLI to thoth 0.4.0 (was 0.3.0)
+
 ## [0.5.2](https://github.com/Remade-With-Rust/rusty_zstd/compare/rusty_zstd-v0.5.1...rusty_zstd-v0.5.2) - 2026-12-09
 
 Compressed and decoded output are byte-identical to 0.5.1.
