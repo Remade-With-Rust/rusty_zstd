@@ -6,6 +6,20 @@ based on [Keep a Changelog](https://keepachangelog.com/); this project uses
 
 ## [Unreleased]
 
+### Released -- 0.5.4 (2026-12-24): Huffman literals in assembly
+
+- `hufasm.rs` (x86-64, AVX2 and BMI2, `std`): three symbols a lookup, 11 to 13
+  bits, early refill, a table stamped out of smaller ones. Decode is 1.32x C zstd
+  1.5.7 on average (was 1.22x) and ahead in every cell; x-ray at L1, C's last
+  win, went from 0.81x to 1.47x. What paid and what did not, with numbers:
+  `tools/cyclebench`.
+- Costs: up to 81 KiB of table in a decoder; samba at L19 is 1.4% slower, and
+  1.5 KiB pieces of x-ray 4%.
+- Two reviews found no wrong decode. They did find a table buffer that could grow
+  to 150 KiB, a dictionary frame that failed on a heap where 0.5.3 decoded it,
+  and tests that an off-by-one in the output bound would have passed. All fixed,
+  and the new tests were shown to fail on each mistake.
+
 ### Released -- 0.5.3 (2026-12-24): decoding on small heaps (#43)
 
 Reported by [@rickeyski](https://github.com/rickeyski), from an ESP32.

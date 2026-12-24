@@ -7,6 +7,49 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.4](https://github.com/Remade-With-Rust/rusty_zstd/compare/rusty_zstd-v0.5.3...rusty_zstd-v0.5.4) - 2026-12-24
+
+A new Huffman decoder for 64-bit x86. Compressed output, decoded output and every
+error are the same as in 0.5.3.
+
+### Performance
+
+Decoding is 1.32 times as fast as C zstd 1.5.7 on average, from 1.22, and faster
+in all 24 cells of the README's table. C's last win there, x-ray at L1, went from
+0.81 to 1.47 times its speed. Against 0.5.3, whole frames of 8 MiB, CPU cycles on
+two cores of an i7-14650HX:
+
+| level | mean of six files | x-ray | the others |
+|---|---:|---:|---:|
+| L1 | +19% | +82% | +6% to +16% |
+| L3 | +8% | +36% | +1% to +6% |
+| L9 | +3% | +7% | +1% to +4% |
+| L19 | +2% | +4% | **-1.4%** (samba) to +3% |
+
+Frames of 4 KiB and more gain as well, up to 60% on x-ray. Pieces of x-ray of
+1.5 KiB are **4% slower**.
+
+- *(decode)* on 64-bit x86 with AVX2, BMI2 and `std`, literal sections of 1,536
+  bytes or more are decoded by `hufasm.rs`: up to three symbols a lookup from a
+  table of 11 to 13 bits, in assembly, where the Rust decoder and C have two
+  symbols and 11 bits. The table is stamped out of smaller ones, in about half
+  the time the two-symbol table took or less. Every other target and every
+  smaller section keeps the Rust decoder
+- *(decode)* on all targets, the description of a Huffman tree is read eight
+  weights at a time, in about a third fewer cycles
+
+Checked against 0.5.3 on 3 million frames, most of them corrupted: the same bytes
+or the same error for every one. 1.2 million more ran with every buffer against
+an inaccessible page.
+
+### Changed
+
+- *(decode)* where the new decoder is used, a decoder holds up to 81 KiB of
+  Huffman table (it was 12 KiB): up to 23 KiB more heap for the README's sample
+  frames. Builds without `std` need what they needed before. A section that
+  reuses a dictionary's tree falls back to the dictionary's own tables if there
+  is no room
+
 ## [0.5.3](https://github.com/Remade-With-Rust/rusty_zstd/compare/rusty_zstd-v0.5.2...rusty_zstd-v0.5.3) - 2026-12-24
 
 Decoding on small heaps, and faster decoding. The first half starts from
