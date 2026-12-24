@@ -57,6 +57,11 @@ jobs:
             exit 1
           fi
           echo 'poison check ok: the gate fails when the arms are forced scalar'
+      # Long offsets (58 extra bits in one sequence). The `Test` step decodes
+      # them with the assembly sequence loop on these runners; this runs the
+      # Rust loop that every other target uses.
+      - name: Long offsets in the Rust sequence loop
+        run: cargo test -p rusty_zstd --release --features bench-arms --test long_offset_bits
       # ENV ARMS (issue #33). The plain `Test` step above proves the RZSTD_*
       # variables cannot reach a default build; this proves the same knobs DO
       # reach a `bench-arms` build, so that equality is not vacuous, and that
