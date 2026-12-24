@@ -1187,10 +1187,12 @@ fn complete_weights(wbuf: &mut [u8; 256], n_wo: usize) -> Result<([u32; 13], u8)
 /// memcpy of up to 255 bytes per Huffman table build (~800 per board).
 /// `want_x2 = false` skips the X2 build entirely.
 ///
-/// HUFF-1: `HuffCTable.table` is `#[allow(dead_code)]` and documented as the
-/// "Decode twin kept as the test oracle". Release encode code reads only its X1
-/// half, at build time, to derive `entry[]` and `code[]`; the X2 half is read
-/// solely by `HuffmanTable`'s DECODE methods, which the encoder never calls.
+/// HUFF-1: `HuffCTable.table` is the "Decode twin kept as the test oracle".
+/// Release encode code read only its X1 half, at build time, to derive
+/// `entry[]` and `code[]`; the X2 half is read solely by `HuffmanTable`'s
+/// DECODE methods, which the encoder never calls. (P7: the twin is now
+/// test-only, and `ctable_from_nbits` derives a complete code's codes without
+/// building this table at all; `ctable_from_weights` still reads its X1 half.)
 ///
 /// Measured: **665-754 X2 tables built per 88 MiB encoded, and 0 used** -- each
 /// a 2048-entry data-dependent gather, ~1.5M wasted gather operations per
@@ -1727,6 +1729,7 @@ mod huff_pool {
 #[cfg(all(feature = "std", feature = "alloc"))]
 impl Drop for HuffCTable {
     fn drop(&mut self) {
+        #[cfg(test)]
         huff_pool::give(
             core::mem::take(&mut self.table.table),
             core::mem::take(&mut self.table.table_x2),
@@ -1745,8 +1748,10 @@ pub(crate) struct HuffCTable {
     /// `nbits` bits, `nbits` itself in the low byte, 0 = missing. One load
     /// feeds all three operations of a symbol -- see `emit_celt`.
     celt: [u64; 256],
-    /// Decode twin kept as the test oracle (`ct.table.decode_stream`).
-    #[allow(dead_code)]
+    /// Decode twin kept as the test oracle (`ct.table.decode_stream`). Test
+    /// builds only: a shipping build derives the codes without it (P7, see
+    /// `canonical_codes`), so nothing there would read it.
+    #[cfg(test)]
     table: HuffmanTable,
     weights_wo_last: Vec<u8>,
     /// Longest code in this table (`tableLog`); picks `emit_celt`'s unroll.
@@ -2553,29 +2558,36 @@ fn ctable_from_nbits(nbits: &[u8; 256], freq: Option<&[u32; 256]>) -> Result<Huf
         return Err(Error::Corruption);
     }
     wtmp[..weights.len()].copy_from_slice(&weights);
-    let table = table_from_weights(None, &mut wtmp, weights.len(), cfg!(test))?;
-    let mut out_nbits = [0u8; 256];
-    let mut code = [0u16; 256];
-    let max = table.max_bits;
-    for (idx, &e) in table.table.iter().enumerate() {
-        let sym = e as u8;
-        let nb = (e >> 8) as u8;
-        if nb == 0 {
-            continue;
-        }
-        // SAFETY: `sym` is a `u8` and `out_nbits`/`code` are `[_; 256]` --
-        // in range BY TYPE, for every possible value.
-        #[allow(unsafe_code)]
-        unsafe {
-            if *out_nbits.get_unchecked(sym as usize) == 0 {
-                *out_nbits.get_unchecked_mut(sym as usize) = nb;
-                let shift = u32::from(max.saturating_sub(nb));
-                *code.get_unchecked_mut(sym as usize) = (idx >> shift) as u16;
-            }
-        }
+    // P7: a complete code -- every code this crate's builder makes -- needs no
+    // decode table to find its codes; `canonical_codes` counts them out
+    // directly. An incomplete one still goes through the table, which fills
+    // the gap with the implied last weight exactly as a decoder would.
+    if let Some(code) = canonical_codes(nbits, max_symbol, huff_log) {
+        #[cfg(test)]
+        let table = {
+            let table = table_from_weights(None, &mut wtmp, weights.len(), true)?;
+            let (want_nbits, want_code) = codes_from_dtable(&table);
+            assert_eq!((&want_nbits[..], &want_code[..]), (&nbits[..], &code[..]));
+            table
+        };
+        return Ok(finish_ctable(
+            pack_huff_entries(nbits, &code),
+            #[cfg(test)]
+            table,
+            weights,
+            nbits,
+            freq,
+        ));
     }
+    let table = table_from_weights(None, &mut wtmp, weights.len(), cfg!(test))?;
+    let (out_nbits, code) = codes_from_dtable(&table);
+    // The twin is not kept outside tests: its buffers go back to the pool
+    // here, as `HuffCTable`'s Drop hands them back when it is.
+    #[cfg(all(feature = "std", not(test)))]
+    huff_pool::give(table.table, table.table_x2);
     Ok(finish_ctable(
         pack_huff_entries(&out_nbits, &code),
+        #[cfg(test)]
         table,
         weights,
         &out_nbits,
@@ -2591,6 +2603,74 @@ pub(crate) fn ctable_from_weights(weights: &[u8]) -> Result<HuffCTable, Error> {
     }
     wtmp[..weights.len()].copy_from_slice(weights);
     let table = table_from_weights(None, &mut wtmp, weights.len(), cfg!(test))?;
+    let (out_nbits, code) = codes_from_dtable(&table);
+    // The twin is not kept outside tests: its buffers go back to the pool
+    // here, as `HuffCTable`'s Drop hands them back when it is.
+    #[cfg(all(feature = "std", not(test)))]
+    huff_pool::give(table.table, table.table_x2);
+    Ok(finish_ctable(
+        pack_huff_entries(&out_nbits, &code),
+        #[cfg(test)]
+        table,
+        weights.to_vec(),
+        &out_nbits,
+        None,
+    ))
+}
+
+/// The prefix codes of a complete code with these lengths (`nbits[s]` bits for
+/// symbol `s`, 0 = absent), or `None` if the code is not complete.
+///
+/// RFC 8878 section 4.2.1.1: symbols are sorted by weight -- shortest codes
+/// last -- and by symbol within a weight, and the codes are handed out in that
+/// order, counting up from 0 and dropping a bit at each step to a shorter
+/// length. The first code of each length is therefore the count of longer codes
+/// before it, scaled to its length, and in a complete code that count is a
+/// whole number of codes: the Kraft sum of the lengths at or below `n` bits is
+/// a multiple of `2^(huff_log - n)`, and so is the whole sum, `2^huff_log`.
+/// That is the same code a decode table built from these weights assigns, at
+/// `first slot >> (huff_log - nbits)`, without building one.
+///
+/// Complete means `sum 2^(huff_log - nbits) == 2^huff_log`. It is also what a
+/// Huffman_Tree_Description requires of the weights it states plus the one it
+/// implies, so an incomplete code here cannot be written as stated anyway.
+#[cfg(feature = "alloc")]
+fn canonical_codes(nbits: &[u8; 256], max_symbol: usize, huff_log: u8) -> Option<[u16; 256]> {
+    let log = u32::from(huff_log);
+    // Index by `nb & 15`: `nb <= huff_log <= MAX_BITS` (11), checked by the
+    // caller, so the mask changes nothing and removes the bounds checks.
+    let mut count = [0u32; 16];
+    for &nb in nbits.get(..=max_symbol)? {
+        count[usize::from(nb & 15)] += 1;
+    }
+    let mut kraft = 0u32;
+    for nb in 1..=log {
+        kraft += count[nb as usize & 15] << (log - nb);
+    }
+    if kraft != 1 << log {
+        return None;
+    }
+    let mut next = [0u32; 16];
+    let mut first = 0u32;
+    for nb in (1..=log).rev() {
+        next[nb as usize & 15] = first;
+        first = (first + count[nb as usize & 15]) >> 1;
+    }
+    let mut code = [0u16; 256];
+    for (c, &nb) in code.iter_mut().zip(&nbits[..=max_symbol]) {
+        if nb != 0 {
+            let slot = &mut next[usize::from(nb & 15)];
+            *c = *slot as u16;
+            *slot += 1;
+        }
+    }
+    Some(code)
+}
+
+/// The `(nbits, code)` of every symbol in a decode table: its first slot,
+/// shifted down to its length.
+#[cfg(feature = "alloc")]
+fn codes_from_dtable(table: &HuffmanTable) -> ([u8; 256], [u16; 256]) {
     let mut out_nbits = [0u8; 256];
     let mut code = [0u16; 256];
     let max = table.max_bits;
@@ -2611,13 +2691,7 @@ pub(crate) fn ctable_from_weights(weights: &[u8]) -> Result<HuffCTable, Error> {
             }
         }
     }
-    Ok(finish_ctable(
-        pack_huff_entries(&out_nbits, &code),
-        table,
-        weights.to_vec(),
-        &out_nbits,
-        None,
-    ))
+    (out_nbits, code)
 }
 
 /// Read a Huffman_Tree_Description ONCE and build both of a dictionary's
@@ -2727,7 +2801,7 @@ mod nbits_census {
 #[cfg(feature = "alloc")]
 fn finish_ctable(
     entry: [u32; 256],
-    table: HuffmanTable,
+    #[cfg(test)] table: HuffmanTable,
     weights_wo_last: Vec<u8>,
     nbits: &[u8; 256],
     freq: Option<&[u32; 256]>,
@@ -2750,6 +2824,7 @@ fn finish_ctable(
     HuffCTable {
         entry,
         celt,
+        #[cfg(test)]
         table,
         weights_wo_last,
         max_nbits,
@@ -3847,6 +3922,114 @@ fn raw_or_rle_parts(lits: &[u8], rle: bool) -> ([u8; 3], usize, &[u8]) {
 
 #[cfg(all(test, feature = "alloc"))]
 mod tests {
+
+    /// The codes a decode table built from `nbits` assigns, as the encoder
+    /// derived them before P7.
+    fn dtable_codes(nbits: &[u8; 256]) -> ([u8; 256], [u16; 256]) {
+        let max_symbol = nbits.iter().rposition(|&nb| nb > 0).unwrap();
+        let huff_log = *nbits.iter().max().unwrap();
+        let mut wtmp = [0u8; 256];
+        for s in 0..max_symbol {
+            if nbits[s] != 0 {
+                wtmp[s] = huff_log + 1 - nbits[s];
+            }
+        }
+        let table = table_from_weights(None, &mut wtmp, max_symbol, false).unwrap();
+        codes_from_dtable(&table)
+    }
+
+    /// P7: `canonical_codes` gives every complete code the codes its decode
+    /// table assigns, and refuses every code that is not complete.
+    #[test]
+    fn canonical_codes_are_the_decode_table_codes() {
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let mut rand = move |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % n as u64) as usize
+        };
+        for _ in 0..3000 {
+            // A random complete code: split random leaves of a one-leaf tree,
+            // never past MAX_BITS, until it has `n` of them.
+            let n = 2 + rand(255);
+            let mut depths = vec![0u8];
+            while depths.len() < n {
+                let i = rand(depths.len());
+                if depths[i] < MAX_BITS {
+                    depths[i] += 1;
+                    depths.push(depths[i]);
+                }
+            }
+            // On random symbols, leaving the others absent.
+            let mut syms: Vec<usize> = (0..256).collect();
+            for i in (1..256).rev() {
+                syms.swap(i, rand(i + 1));
+            }
+            let mut nbits = [0u8; 256];
+            for (&s, &d) in syms.iter().zip(&depths) {
+                nbits[s] = d;
+            }
+            let max_symbol = nbits.iter().rposition(|&nb| nb > 0).unwrap();
+            let huff_log = *nbits.iter().max().unwrap();
+            let (want_nbits, want_code) = dtable_codes(&nbits);
+            assert_eq!(want_nbits, nbits);
+            assert_eq!(
+                canonical_codes(&nbits, max_symbol, huff_log),
+                Some(want_code)
+            );
+
+            // One symbol fewer leaves a gap; one more oversubscribes.
+            let mut short = nbits;
+            short[syms[rand(n)]] = 0;
+            let short_max = short.iter().rposition(|&nb| nb > 0).unwrap();
+            assert_eq!(canonical_codes(&short, short_max, huff_log), None);
+            if n < 256 {
+                let mut over = nbits;
+                over[syms[n]] = huff_log;
+                let over_max = over.iter().rposition(|&nb| nb > 0).unwrap();
+                assert_eq!(canonical_codes(&over, over_max, huff_log), None);
+            }
+        }
+    }
+
+    /// Every code `huffman_nbits` builds is complete, so the encoder never
+    /// takes `ctable_from_nbits`'s decode-table fallback.
+    #[test]
+    fn built_codes_are_complete() {
+        let mut x = 0x2545_F491_4F6C_DD1Du64;
+        let mut rand = move |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
+        };
+        let mut built = 0;
+        for round in 0..3000 {
+            let nsym = 2 + rand(255) as usize;
+            let mut freq = [0u32; 256];
+            for f in freq.iter_mut().take(nsym) {
+                // Flat, skewed and extreme (forcing the length limit) mixes.
+                *f = match round % 3 {
+                    0 => 1 + rand(100) as u32,
+                    1 => 1 + (1u32 << rand(16)),
+                    _ => 1 + (1u32 << rand(28)),
+                };
+            }
+            let Ok(nbits) = huffman_nbits(&freq) else {
+                continue;
+            };
+            let max_symbol = nbits.iter().rposition(|&nb| nb > 0).unwrap();
+            let huff_log = *nbits.iter().max().unwrap();
+            assert!(
+                canonical_codes(&nbits, max_symbol, huff_log).is_some(),
+                "round {round}: incomplete {:?}",
+                &nbits[..nsym]
+            );
+            built += 1;
+        }
+        assert!(built > 2500, "{built}");
+    }
 
     /// RLE literals (section type 1) emitted directly. The mode-coverage test
     /// in `encode.rs` used to reach this through the match finder's residue,
