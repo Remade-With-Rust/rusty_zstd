@@ -1495,6 +1495,11 @@ pub(crate) fn dfast_ml_min() -> f32 {
 pub(crate) static DFAST_ML_MIN_CACHE: core::sync::atomic::AtomicU32 =
     core::sync::atomic::AtomicU32::new(u32::MAX);
 
+/// The shipped `dfast_step_forced`: 0, the dispatch. Both builds return it
+/// when the knob is not read; `no_std` returned 1, a fixed density, and wrote
+/// different bytes at levels 3 and 4 (tests/no_std_output.rs).
+const DFAST_STEP_SHIPPED: usize = 0;
+
 /// Non-zero forces a fixed density (measurement arm); 0 = dispatch.
 pub(crate) fn dfast_step_forced() -> usize {
     #[cfg(feature = "std")]
@@ -1512,12 +1517,12 @@ pub(crate) fn dfast_step_forced() -> usize {
         }
         let v: usize = crate::env_knob_parse("RZSTD_DFAST_STEP")
             .filter(|v| *v >= 1)
-            .unwrap_or(0);
+            .unwrap_or(DFAST_STEP_SHIPPED);
         DFAST_STEP_ARM.store(v as u32 + 1, Ordering::Relaxed);
         v
     }
     #[cfg(not(feature = "std"))]
-    1
+    DFAST_STEP_SHIPPED
 }
 
 pub static DFAST_MATCH_BYTES: crate::census64::AtomicU64 = crate::census64::AtomicU64::new(0);

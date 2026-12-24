@@ -2056,6 +2056,11 @@ fn prime_bt_extent() -> usize {
 /// 0 = unresolved, 1 = heads only (shipped), 2 = build the tree.
 static PRIME_BT_TREE_ARM: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
 
+/// The shipped tree priming: heads only. `no_std` built the tree, and wrote
+/// different bytes for a prefix or dictionary at the binary-tree levels
+/// (tests/no_std_output.rs).
+const PRIME_BT_TREE_SHIPPED: bool = false;
+
 /// Bench hook: `false` restores heads-only priming.
 pub fn set_prime_bt_tree_arm(build: bool) {
     PRIME_BT_TREE_ARM.store(u8::from(build) + 1, core::sync::atomic::Ordering::Relaxed);
@@ -2069,12 +2074,15 @@ fn prime_bt_tree_enabled() -> bool {
         _ => {
             #[cfg(feature = "std")]
             {
-                let on = crate::env_knob_is1("RZSTD_PRIME_BT_TREE");
+                let on = match crate::env_knob("RZSTD_PRIME_BT_TREE") {
+                    Ok(v) => v.trim() == "1",
+                    Err(()) => PRIME_BT_TREE_SHIPPED,
+                };
                 PRIME_BT_TREE_ARM.store(u8::from(on) + 1, core::sync::atomic::Ordering::Relaxed);
                 on
             }
             #[cfg(not(feature = "std"))]
-            true
+            PRIME_BT_TREE_SHIPPED
         }
     }
 }
