@@ -143,6 +143,17 @@ mod frame;
 mod fse;
 #[cfg(feature = "alloc")]
 mod grow;
+#[cfg_attr(
+    not(all(
+        target_arch = "x86_64",
+        target_pointer_width = "64",
+        feature = "std",
+        not(miri)
+    )),
+    path = "hufasm_none.rs"
+)]
+#[allow(unsafe_code)]
+mod hufasm;
 mod huffman;
 #[cfg(all(feature = "alloc", feature = "std"))]
 mod in_bench;
@@ -360,6 +371,9 @@ pub use encode::{take_ent_save, take_n9_basic};
 #[doc(hidden)]
 #[cfg(feature = "profile")]
 pub use fse::take_d6_spread;
+#[doc(hidden)]
+#[cfg(feature = "bench-arms")]
+pub use hufasm::set_hufasm_arm;
 
 #[doc(hidden)]
 #[cfg(feature = "bench-arms")]

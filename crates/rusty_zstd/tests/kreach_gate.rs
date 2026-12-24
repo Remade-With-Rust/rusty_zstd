@@ -108,6 +108,7 @@ fn every_dispatch_site_routes_to_its_kernel() {
         rusty_zstd::set_xxh_avx2_arm(false);
         rusty_zstd::set_seqloop_avx2_arm(false);
         rusty_zstd::set_eqlen_arm(3);
+        rusty_zstd::set_hufasm_arm(255);
     }
     let bmi2 = have_bmi2();
     let vec = have_vec();
@@ -186,11 +187,45 @@ fn every_dispatch_site_routes_to_its_kernel() {
         }
     }
 
+    // `corpus` is nearly all matches: its largest literals section has 339
+    // bytes, which `hufasm.rs` rightly declines. Skewed letters are nearly all
+    // literals.
+    {
+        let mut x = 0x2545_F491_4F6C_DD1Du64;
+        let letters: Vec<u8> = (0..256 << 10)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                b' ' + ((x >> 20 & 63) * (x >> 40 & 63) / 64) as u8
+            })
+            .collect();
+        let _ = kreach::take();
+        let z = rusty_zstd::compress(&letters, 1).expect("compress");
+        let e = kreach::take();
+        let out = rusty_zstd::decompress(&z).expect("decompress");
+        let d = kreach::take();
+        assert_eq!(out, letters, "letters roundtrip");
+        for i in 0..N_SLOTS {
+            enc[i].0 += e[i].0;
+            enc[i].1 += e[i].1;
+            dec[i].0 += d[i].0;
+            dec[i].1 += d[i].1;
+        }
+        let (h, m) = dec[kreach::K_HUF_WIDE];
+        assert!(
+            h + m > 0 || !cfg!(target_arch = "x86_64"),
+            "no section large enough for hufasm.rs: its slot would be skipped"
+        );
+    }
+
     let mut checked = 0usize;
     let mut failures = Vec::new();
     for (side, t) in [("encode", &enc), ("decode", &dec)] {
         for i in 0..N_SLOTS {
-            let needed = if NEEDS_VEC.contains(&i) {
+            let needed = if i == kreach::K_HUF_WIDE {
+                vec && bmi2
+            } else if NEEDS_VEC.contains(&i) {
                 vec
             } else if NEEDS_BMI2.contains(&i) {
                 bmi2
@@ -228,8 +263,8 @@ fn every_dispatch_site_routes_to_its_kernel() {
     // A gate that checks nothing must fail, not pass. This is the failure mode
     // that let the original defect survive: silence read as success.
     //
-    // The floor is HOST-DERIVED, not the constant 6 it started as. Eight of the
-    // ten slots need BMI2, which no aarch64 host has -- and macOS runners are
+    // The floor is HOST-DERIVED, not the constant 6 it started as. Nine of the
+    // eleven slots need BMI2, which no aarch64 host has -- and macOS runners are
     // aarch64 -- so they are SKIPPED by design there and a constant 6 failed a
     // perfectly-routed build. The floor still exists (silence must not pass); it
     // just tracks what this CPU can actually route.

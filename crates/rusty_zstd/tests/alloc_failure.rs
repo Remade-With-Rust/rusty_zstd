@@ -21,6 +21,9 @@ thread_local! {
     /// Bytes that may be live at once, and that are.
     static HEAP: Cell<usize> = const { Cell::new(usize::MAX) };
     static LIVE: Cell<usize> = const { Cell::new(0) };
+    /// Refuse what only the wide Huffman table asks for: more than 8 KiB of
+    /// four-byte entries.
+    static NO_WIDE: Cell<bool> = const { Cell::new(false) };
 }
 
 struct Stingy;
@@ -34,7 +37,8 @@ unsafe impl GlobalAlloc for Stingy {
             let live = LIVE.get() + l.size();
             // Once the grant runs out, everything is refused: a decoder that
             // retries at the exact size must not slip through either.
-            if GRANT.get() == 0 || live > HEAP.get() {
+            let wide = NO_WIDE.get() && l.align() == 4 && l.size() > 8192;
+            if GRANT.get() == 0 || live > HEAP.get() || wide {
                 REFUSED.set(REFUSED.get() + 1);
                 return std::ptr::null_mut();
             }
@@ -267,4 +271,47 @@ fn the_size_guess_respects_the_callers_cap() {
         assert_eq!(r, Err(Error::ContentSizeTooLarge));
         assert_eq!(refused, 0, "{frame_len}-byte frame reserved past its cap");
     }
+}
+
+/// A section that reuses a dictionary's Huffman tree can be decoded with the
+/// tables the dictionary brought. If there is no room for a quicker one, it is.
+#[cfg(feature = "std")]
+#[test]
+fn a_dictionarys_tables_do_without_a_quicker_one() {
+    let mut x = 0x2545_F491_4F6C_DD1Du64;
+    // Letters with a skew and nothing to match: nearly all literals.
+    let mut letters = |n: usize| -> Vec<u8> {
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        (0..n)
+            .map(|_| b'a' + ((next() >> 40) % 26).min((next() >> 40) % 26) as u8)
+            .collect()
+    };
+    let samples: Vec<Vec<u8>> = (0..200).map(|_| letters(1000)).collect();
+    let refs: Vec<&[u8]> = samples.iter().map(|s| &s[..]).collect();
+    let raw = rusty_zstd::train(&refs, Default::default()).unwrap();
+    let dict = Dictionary::from_bytes(&raw).unwrap();
+    let src = letters(7_000);
+    let z = compress_using_dict(&src, &dict, 1).unwrap();
+    // Block header, then the literals' type: 3 is "the tree from before".
+    let flags = usize::from(z[4]);
+    let single = flags >> 5 & 1;
+    let content_size = [single, 2, 4, 8][flags >> 6];
+    let header = 5 + (1 - single) + [0, 1, 2, 4][flags & 3] + content_size;
+    assert_eq!(z[header] >> 1 & 3, 2, "a compressed block");
+    assert_eq!(z[header + 3] & 3, 3, "treeless literals");
+
+    NO_WIDE.set(true);
+    let (got, refused) = stingy(usize::MAX, usize::MAX, || decompress_using_dict(&z, &dict));
+    NO_WIDE.set(false);
+    assert!(got.expect("decodes without it") == src);
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("bmi2") {
+        assert!(refused > 0, "the wide table was not asked for");
+    }
+    let _ = refused;
 }

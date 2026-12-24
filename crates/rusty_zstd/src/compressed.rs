@@ -464,7 +464,7 @@ pub(crate) fn decode_literals(
             let (table, tree_size) = huffman::read_table(
                 huff_recycle,
                 section,
-                huffman::want_x2(regen as usize, csize as usize),
+                huffman::tables_for(regen as usize, csize as usize),
             )?;
             // BRICK 63: MOVE the freshly-read table into `state`, then borrow it
             // back to decode with. It was being CLONED into `state` and the
@@ -483,10 +483,9 @@ pub(crate) fn decode_literals(
         3 => {
             let table = state.huff.as_mut().ok_or(Error::Corruption)?;
             // The reused table may have been built X1-only for a smaller
-            // section; give this one X2 if building it pays here.
-            if huffman::want_x2(regen as usize, csize as usize) {
-                table.ensure_x2()?;
-            }
+            // section; give this one more if building it pays here.
+            let tables = huffman::tables_for(regen as usize, csize as usize);
+            table.ensure(tables, regen as usize)?;
             let table = &*table;
             let section = r.take(csize as usize)?;
             decode_huff_streams(recycle, table, section, regen, n_streams)

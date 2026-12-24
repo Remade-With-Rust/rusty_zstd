@@ -146,14 +146,17 @@ impl<'a> BitRev<'a> {
         self.bits_consumed > 64 && self.ptr == 0
     }
 
-    /// C `BIT_reloadDStream() == BIT_DStream_unfinished` after a reload: the
-    /// window still has at least 8 bytes of stream BEHIND it, so the container
-    /// was refilled whole (>= 57 unread bits) and nothing near the end of the
-    /// stream is in play. A fast loop may read up to 57 bits before its next
-    /// reload without checking anything.
+    /// The unread bits of the current window, next one at the top.
     #[inline(always)]
-    pub(crate) fn unfinished(&self) -> bool {
-        self.ptr >= 8 && self.bits_consumed < 8
+    pub(crate) fn word(&self) -> u64 {
+        self.bit_container
+    }
+
+    /// How many bits of [`BitRev::word`] are the stream's. After a reload that
+    /// is 57 or more, except in the stream's first eight bytes.
+    #[inline(always)]
+    pub(crate) fn word_bits(&self) -> u32 {
+        64u32.saturating_sub(self.bits_consumed)
     }
 
     /// C `BIT_endOfDStream`: every bit of the stream consumed, and no more.

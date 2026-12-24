@@ -97,6 +97,7 @@ fn main() {
         // never exercises the scalar side of that tap. Arm 3 routes through
         // the same site a non-AVX2 CPU takes, which is the branch under test.
         rusty_zstd::set_eqlen_arm(3);
+        rusty_zstd::set_hufasm_arm(255);
     } else {
         rusty_zstd::set_xxh_avx2_arm(true);
     }

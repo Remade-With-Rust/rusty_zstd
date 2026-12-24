@@ -3,6 +3,7 @@
 use crate::bit::{BitRev, SeqBits};
 use crate::error::Error;
 use crate::fse;
+use crate::hufasm::{self, Wide};
 
 #[cfg(all(feature = "alloc", test))]
 use alloc::vec;
@@ -21,6 +22,30 @@ pub(crate) struct HuffmanTable {
     /// C `HUF_DEltX2`: `seq16 | nbits<<16 | length<<24`. length is 1 or 2.
     table_x2: Vec<u32>,
     max_bits: u8,
+    /// Instead of the other two, where there is one: every section is then
+    /// decoded with it.
+    wide: Wide,
+}
+
+/// Which tables to decode a section with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Tables {
+    X1,
+    /// X1 and X2.
+    X2,
+    /// `hufasm.rs`, with so many bits of index.
+    Wide(u8),
+}
+
+/// The quickest tables for a section, their build included.
+pub(crate) fn tables_for(dst_size: usize, src_size: usize) -> Tables {
+    if let Some(bits) = hufasm::width(dst_size, src_size) {
+        Tables::Wide(bits)
+    } else if want_x2(dst_size, src_size) {
+        Tables::X2
+    } else {
+        Tables::X1
+    }
 }
 
 /// N13 probe: `[calls, sum of present.len(), sum of present.len()^2]`.
@@ -137,6 +162,9 @@ impl HuffmanTable {
         if dst.is_empty() {
             return Ok(());
         }
+        if self.wide.ready() {
+            return self.wide.decode1(src, dst);
+        }
         let mut br = BitRev::new(src)?;
         if self.use_x2(dst.len(), src.len()) {
             #[cfg(feature = "profile")]
@@ -233,12 +261,48 @@ impl HuffmanTable {
         Ok(())
     }
 
+    /// Have the tables for a treeless section, which reuses an earlier one's
+    /// or a dictionary's.
+    pub(crate) fn ensure(&mut self, tables: Tables, dst_size: usize) -> Result<(), Error> {
+        match tables {
+            _ if self.wide.ready() => Ok(()),
+            Tables::X1 => Ok(()),
+            Tables::X2 => self.ensure_x2(),
+            // X2 costs nothing here if it is there already.
+            Tables::Wide(_) if !self.table_x2.is_empty() && dst_size < WIDE_OVER_X2 => Ok(()),
+            Tables::Wide(bits) => {
+                let mut weights = [0u8; 256];
+                let mut at = 0usize;
+                while let Some(&e) = self.table.get(at) {
+                    let nb = (e >> 8) as u8;
+                    if nb == 0 || nb > self.max_bits {
+                        return Err(Error::Corruption);
+                    }
+                    weights[usize::from(e as u8)] = self.max_bits + 1 - nb;
+                    at += 1 << (self.max_bits - nb);
+                }
+                match self.wide.build(&weights, 256, self.max_bits, bits) {
+                    // The tables that are here can decode it too.
+                    Err(crate::grow::ALLOC_FAILED) => Ok(()),
+                    r => r,
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wide(&self) -> &Wide {
+        &self.wide
+    }
+
     /// Fallible `Clone`, for the per-frame copy of a dictionary's table.
     pub(crate) fn try_clone(&self) -> Result<Self, Error> {
         Ok(Self {
             table: crate::grow::try_to_vec(&self.table)?,
             table_x2: crate::grow::try_to_vec(&self.table_x2)?,
             max_bits: self.max_bits,
+            // A dictionary's table has none: it does not know its sections.
+            wide: Wide::NONE,
         })
     }
 
@@ -396,10 +460,20 @@ impl HuffmanTable {
         // The BMI2 arm below STAYS: 36 real ISA ops in 702 instructions, on
         // the per-literal-byte path. That one earns its place.
         //
+        // (`hufasm.rs`, first in line below, is another matter: written for AVX2
+        // and BMI2, and it asks for both.)
+        //
         // The retired guard tested `has_avx2() && has_bmi2()` deliberately --
         // a twin compiled with avx2 but dispatched on bmi2 alone would execute
         // VEX on Skylake Pentium/Celeron parts that ship BMI2 with AVX2 fused
         // off. With the arm gone that hazard goes with it.
+        if self.wide.ready() {
+            crate::kreach::hit(crate::kreach::K_HUF_WIDE);
+            return self.wide.decode4([s0, s1, s2, s3], [d0, d1, d2, d3]);
+        }
+        if hufasm::takes(d0.len() + d1.len() + d2.len() + d3.len()) {
+            crate::kreach::miss(crate::kreach::K_HUF_WIDE);
+        }
         #[cfg(all(target_arch = "x86_64", feature = "std"))]
         if crate::simd::has_bmi2() {
             crate::kreach::hit(crate::kreach::K_HUF_DEC4X);
@@ -946,26 +1020,40 @@ fn x1_sym(q: &mut SeqBits<'_>, dt: &[u16], mask: usize, max: u32) -> u8 {
 /// attribute was also sitting BELOW it, which is why the two doc blocks had
 /// drifted apart.
 ///
-/// `want_x2`: also build the X2 (two-symbol) table. It costs an upsample to
+/// `tables`: which ones to build ([`tables_for`]). X2 costs an upsample to
 /// `FAST_TABLELOG` plus a 2,048-entry gather, which dwarfs decoding a small
-/// section, so a caller that knows its section can never take the X2 arm
-/// passes `false` (see [`want_x2`]). The table then decodes on X1, and
-/// [`HuffmanTable::ensure_x2`] can add X2 later if a reuse needs it.
+/// section. A table read without it decodes on X1, and
+/// [`HuffmanTable::ensure`] can add what a later reuse needs.
 #[inline(never)]
 pub(crate) fn read_table(
     recycle: Option<HuffmanTable>,
     src: &[u8],
-    want_x2: bool,
+    tables: Tables,
 ) -> Result<(HuffmanTable, usize), Error> {
     let mut wbuf = [0u8; 256];
     let (wlen, used) = read_weights(src, &mut wbuf)?;
-    let table = table_from_weights(recycle, &mut wbuf, wlen, want_x2)?;
+    let table = if let Tables::Wide(bits) = tables {
+        let (_, max_bits) = complete_weights(&mut wbuf, wlen)?;
+        let mut t = recycle.unwrap_or(HuffmanTable {
+            table: Vec::new(),
+            table_x2: Vec::new(),
+            max_bits,
+            wide: Wide::NONE,
+        });
+        t.table.clear();
+        t.table_x2.clear();
+        t.max_bits = max_bits;
+        t.wide.build(&wbuf, wlen + 1, max_bits, bits)?;
+        t
+    } else {
+        table_from_weights(recycle, &mut wbuf, wlen, tables == Tables::X2)?
+    };
     Ok((table, used))
 }
 
 /// Parse a Huffman_Tree_Description's weights (direct 4-bit, or FSE-coded)
 /// into `wbuf`: `(weights written, description bytes used)`. The last
-/// symbol's weight is implied and is NOT written; `table_from_weights` derives
+/// symbol's weight is implied and is NOT written; [`complete_weights`] derives
 /// it.
 #[inline(always)]
 fn read_weights(src: &[u8], wbuf: &mut [u8; 256]) -> Result<(usize, usize), Error> {
@@ -1006,6 +1094,67 @@ fn read_weights(src: &[u8], wbuf: &mut [u8; 256]) -> Result<(usize, usize), Erro
     }
 }
 
+/// Check a tree's `n_wo` weights and put the last one, which is implied, after
+/// them. Returns how many symbols have each weight, and the longest code's
+/// length.
+fn complete_weights(wbuf: &mut [u8; 256], n_wo: usize) -> Result<([u32; 13], u8), Error> {
+    let weights_wo_last = &wbuf[..n_wo];
+    if weights_wo_last.is_empty() {
+        return Err(Error::Corruption);
+    }
+    let mut rank = [0u32; 13];
+    for &w in weights_wo_last {
+        if w > MAX_BITS {
+            return Err(Error::Corruption);
+        }
+        // SAFETY: `w > MAX_BITS` (11) was rejected just above; `rank` is [_; 13].
+        debug_assert!((w as usize) < rank.len());
+        #[allow(unsafe_code)]
+        unsafe {
+            *rank.get_unchecked_mut(w as usize) += 1;
+        }
+    }
+    let weight_total: u32 = (1..13).map(|w| rank[w] << (w - 1)).sum();
+    if weight_total == 0 {
+        return Err(Error::Corruption);
+    }
+    let table_log = (31 - weight_total.leading_zeros() + 1) as u8;
+    if table_log > MAX_BITS {
+        return Err(Error::Corruption);
+    }
+    let total = 1u32 << table_log;
+    let rest = total - weight_total;
+    if rest == 0 || (rest & (rest - 1)) != 0 {
+        return Err(Error::Corruption);
+    }
+    let last_weight = (31 - rest.leading_zeros() + 1) as u8;
+    if last_weight > MAX_BITS {
+        return Err(Error::Corruption);
+    }
+    // W40 -- append the last weight on the STACK, not via a heap copy.
+    //
+    // This was `Vec::from(weights_wo_last)` followed by one `push`: a heap
+    // allocation and a copy of up to 255 bytes, per Huffman table build, purely
+    // to append a single byte. It was the largest remaining allocation class in
+    // the decode census (769 of 1,660, the 200..299-byte bucket). Weights are
+    // indexed by symbol, so the count is bounded by 256.
+    if n_wo + 1 > 256 {
+        return Err(Error::Corruption);
+    }
+    // W42: append in place -- no second buffer, no copy.
+    wbuf[n_wo] = last_weight;
+    // SAFETY: `last_weight > MAX_BITS` was rejected above; `rank` is [_; 13].
+    debug_assert!((last_weight as usize) < rank.len());
+    #[allow(unsafe_code)]
+    unsafe {
+        *rank.get_unchecked_mut(last_weight as usize) += 1;
+    }
+    if rank[1] < 2 || rank[1] % 2 != 0 {
+        return Err(Error::Corruption);
+    }
+    Ok((rank, table_log))
+}
+
 // STACKED-ATTRIBUTE HAZARD, third sighting: an `#[inline(always)]` sat here,
 // ABOVE the doc block, while the outlining note and `#[inline(never)]` were
 // added below it. Both applied to the same item, rustc warned "unused
@@ -1037,79 +1186,27 @@ fn read_weights(src: &[u8], wbuf: &mut [u8; 256]) -> Result<(usize, usize), Erro
 /// once per block and once per dictionary, so a call is free at that rate,
 /// and the two cold stamps were not.
 #[inline(never)]
-fn table_from_weights(
+pub(crate) fn table_from_weights(
     recycle: Option<HuffmanTable>,
     wbuf: &mut [u8; 256],
     n_wo: usize,
     want_x2: bool,
 ) -> Result<HuffmanTable, Error> {
-    let weights_wo_last = &wbuf[..n_wo];
-    let (rec_x1, rec_x2) = match recycle {
-        Some(h) => (h.table, h.table_x2),
+    let (rec_x1, rec_x2, mut wide) = match recycle {
+        Some(h) => (h.table, h.table_x2, h.wide),
         // ALLOC-10: the encoder's call sites pass `None`; take from the pool
         // rather than allocating two fresh table buffers per build.
         #[cfg(all(feature = "std", feature = "alloc"))]
-        None => huff_pool::take(),
+        None => {
+            let (x1, x2) = huff_pool::take();
+            (x1, x2, Wide::NONE)
+        }
         #[cfg(not(all(feature = "std", feature = "alloc")))]
-        None => (Vec::new(), Vec::new()),
+        None => (Vec::new(), Vec::new(), Wide::NONE),
     };
-    if weights_wo_last.is_empty() {
-        return Err(Error::Corruption);
-    }
-    let mut rank = [0u32; 13];
-    let mut weight_total = 0u32;
-    for &w in weights_wo_last {
-        if w > MAX_BITS {
-            return Err(Error::Corruption);
-        }
-        // SAFETY: `w > MAX_BITS` (11) was rejected just above; `rank` is [_; 13].
-        debug_assert!((w as usize) < rank.len());
-        #[allow(unsafe_code)]
-        unsafe {
-            *rank.get_unchecked_mut(w as usize) += 1;
-        }
-        if w > 0 {
-            weight_total += 1 << (w - 1);
-        }
-    }
-    if weight_total == 0 {
-        return Err(Error::Corruption);
-    }
-    let table_log = (31 - weight_total.leading_zeros() + 1) as u8;
-    if table_log > MAX_BITS {
-        return Err(Error::Corruption);
-    }
-    let total = 1u32 << table_log;
-    let rest = total - weight_total;
-    if rest == 0 || (rest & (rest - 1)) != 0 {
-        return Err(Error::Corruption);
-    }
-    let last_weight = (31 - rest.leading_zeros() + 1) as u8;
-    if last_weight > MAX_BITS {
-        return Err(Error::Corruption);
-    }
-    // W40 -- append the last weight on the STACK, not via a heap copy.
-    //
-    // This was `Vec::from(weights_wo_last)` followed by one `push`: a heap
-    // allocation and a copy of up to 255 bytes, per Huffman table build, purely
-    // to append a single byte. It was the largest remaining allocation class in
-    // the decode census (769 of 1,660, the 200..299-byte bucket). Weights are
-    // indexed by symbol, so the count is bounded by 256.
-    if n_wo + 1 > 256 {
-        return Err(Error::Corruption);
-    }
-    // W42: append in place -- no second buffer, no copy.
-    wbuf[n_wo] = last_weight;
+    wide.clear();
+    let (rank, table_log) = complete_weights(wbuf, n_wo)?;
     let weights = &wbuf[..n_wo + 1];
-    // SAFETY: `last_weight > MAX_BITS` was rejected above; `rank` is [_; 13].
-    debug_assert!((last_weight as usize) < rank.len());
-    #[allow(unsafe_code)]
-    unsafe {
-        *rank.get_unchecked_mut(last_weight as usize) += 1;
-    }
-    if rank[1] < 2 || rank[1] % 2 != 0 {
-        return Err(Error::Corruption);
-    }
 
     // C HUF_readDTableX1: fill consecutive slots by increasing weight.
     let table_size = 1usize << table_log;
@@ -1240,6 +1337,7 @@ fn table_from_weights(
         table,
         table_x2,
         max_bits: table_log,
+        wide,
     })
 }
 
@@ -1424,12 +1522,17 @@ fn select_x2(dst_size: usize, src_size: usize) -> bool {
 /// (it keeps large high-Q sections on X1), with no wall-clock gain anywhere.
 const X2_BUILD_MIN: usize = 4096;
 
+/// A dictionary's tree comes with an X2 table. From this many literals on, a
+/// table of `hufasm.rs` built on top of it pays.
+pub(crate) const WIDE_OVER_X2: usize = 6144;
+
 /// Should a section build the X2 table? Only when it is large enough for the
 /// build to pay (`X2_BUILD_MIN`) AND `select_x2` would then decode with it --
 /// building a table the selector declines is pure cost. So a table built for
 /// X2 is always decoded with X2, and which decoder runs for a given section is
-/// exactly what it was when X2 was always built, from 4096 bytes up.
-pub(crate) fn want_x2(dst_size: usize, src_size: usize) -> bool {
+/// exactly what it was when X2 was always built, from 4096 bytes up. (All this
+/// for the sections `hufasm.rs` does not take: [`tables_for`].)
+fn want_x2(dst_size: usize, src_size: usize) -> bool {
     dst_size >= X2_BUILD_MIN && select_x2(dst_size, src_size)
 }
 
@@ -3602,7 +3705,7 @@ fn huff_section_roundtrips(sec: &[u8], lits: &[u8]) -> bool {
     if hdr_csize != payload.len() {
         return false;
     }
-    let Ok((table, tree)) = read_table(None, payload, true) else {
+    let Ok((table, tree)) = read_table(None, payload, Tables::X2) else {
         return false;
     };
     if tree > payload.len() {
@@ -3882,7 +3985,7 @@ mod tests {
             }
             let Ok(ct) = build_ctable(&src) else { continue };
             let Ok(tree) = write_tree(&ct) else { continue };
-            let (t, _) = read_table(None, &tree, false).expect("own tree");
+            let (t, _) = read_table(None, &tree, Tables::X1).expect("own tree");
             seen[t.max_bits as usize] += 1;
             let got = x2_from_x1_into(vec![7; 3], &t.table, t.max_bits);
             assert_eq!(got, x2_slot_by_slot(&t.table, t.max_bits), "round {round}");
@@ -3931,8 +4034,8 @@ mod tests {
                 _ => 5,
             };
             let payload = &sec[header_len..];
-            let (eager, t1) = read_table(None, payload, true).unwrap();
-            let (mut lazy, t2) = read_table(None, payload, false).unwrap();
+            let (eager, t1) = read_table(None, payload, Tables::X2).unwrap();
+            let (mut lazy, t2) = read_table(None, payload, Tables::X1).unwrap();
             assert_eq!(t1, t2);
             assert!(lazy.table_x2.is_empty(), "n={n}: X2 built when not wanted");
             lazy.ensure_x2().unwrap();
@@ -3994,26 +4097,33 @@ mod tests {
         let csize = sec2.len() - header_len;
         assert!(super::want_x2(lits2.len(), csize), "fixture must want X2");
 
-        let mut want = lits1.clone();
-        want.extend_from_slice(&lits2);
-        let mut frame = Vec::new();
-        // 8 KiB window: Block_Maximum_Size must hold the second section.
-        crate::encode::write_frame_header(
-            &mut frame,
-            want.len() as u64,
-            13,
-            false,
-            Some(want.len() as u64),
-            None,
-            false,
-        );
-        for (sec, last) in [(&sec1, false), (&sec2, true)] {
-            let mut block = sec.clone();
-            block.push(0); // Number_of_Sequences = 0
-            let hdr = u32::from(last) | (2 << 1) | ((block.len() as u32) << 3);
-            frame.extend_from_slice(&hdr.to_le_bytes()[..3]);
-            frame.extend_from_slice(&block);
-        }
+        // Sections as blocks without sequences.
+        let frame_of = |parts: &[(&Vec<u8>, &Vec<u8>)]| {
+            let want: Vec<u8> = parts.iter().flat_map(|p| p.0.clone()).collect();
+            let mut frame = Vec::new();
+            // 8 KiB window: Block_Maximum_Size must hold the largest section.
+            crate::encode::write_frame_header(
+                &mut frame,
+                want.len() as u64,
+                13,
+                false,
+                Some(want.len() as u64),
+                None,
+                false,
+            );
+            for (i, (_, sec)) in parts.iter().enumerate() {
+                let mut block = sec.to_vec();
+                block.push(0); // Number_of_Sequences = 0
+                let last = u32::from(i + 1 == parts.len());
+                let hdr = last | (2 << 1) | ((block.len() as u32) << 3);
+                frame.extend_from_slice(&hdr.to_le_bytes()[..3]);
+                frame.extend_from_slice(&block);
+            }
+            (frame, want)
+        };
+        let (frame, want) = frame_of(&[(&lits1, &sec1), (&lits2, &sec2)]);
+        // First with the Rust decoder, whose tables these are.
+        hufasm::set_hufasm_arm(255);
         #[cfg(feature = "profile")]
         let _ = super::take_x2_lazy_fills();
         assert_eq!(crate::decompress(&frame).unwrap(), want);
@@ -4023,6 +4133,28 @@ mod tests {
             1,
             "the lazy X2 fill did not run"
         );
+        for arm in [11, 12, 13, 0] {
+            hufasm::set_hufasm_arm(arm);
+            assert_eq!(crate::decompress(&frame).unwrap(), want, "arm {arm}");
+        }
+
+        // The other way round: a table read for a large section, reused by a
+        // small one of four streams and one of a single stream.
+        let large = gen(3000);
+        let (sec_large, upd) = encode_literals_section(&large, None).unwrap();
+        let HuffUpdate::New(ct) = upd else {
+            panic!("large section must build a table")
+        };
+        let (four, one) = (gen(700), gen(200));
+        let (sec_four, _) = encode_literals_section(&four, Some(&ct)).unwrap();
+        let (sec_one, _) = encode_literals_section(&one, Some(&ct)).unwrap();
+        assert_eq!((sec_four[0] & 3, sec_one[0] & 3), (3, 3), "both treeless");
+        assert!(sec_four[0] >> 2 & 3 != 0 && sec_one[0] >> 2 & 3 == 0);
+        let (frame, want) = frame_of(&[(&large, &sec_large), (&four, &sec_four), (&one, &sec_one)]);
+        for arm in [255, 11, 12, 13, 0] {
+            hufasm::set_hufasm_arm(arm);
+            assert_eq!(crate::decompress(&frame).unwrap(), want, "arm {arm}");
+        }
     }
 
     #[test]
@@ -4049,7 +4181,7 @@ mod tests {
             _ => panic!("unexpected header"),
         };
         let payload = &sec[header_len..];
-        let (table, tree) = read_table(None, payload, true).expect("read_table");
+        let (table, tree) = read_table(None, payload, Tables::X2).expect("read_table");
         let mut out = vec![0u8; src.len()];
         table
             .decode_stream(&payload[tree..], &mut out)
@@ -4419,7 +4551,7 @@ mod tests {
         }
     }
 
-    /// The weights decoder's 4-symbol fast loop must agree with the
+    /// The weights decoder's 8-symbol fast loop must agree with the
     /// per-symbol oracle (`fse::decompress_weights`, which has no fast loop)
     /// on every real tree AND on every single-bit corruption of it: same
     /// weights when both succeed, failure when either fails.
@@ -4477,6 +4609,40 @@ mod tests {
         );
     }
 
+    /// The most bits eight weights can take, 48: a table of 64 states with one
+    /// for each symbol. Our encoder never writes one, so the test above has at
+    /// most 40, and would pass if the fast loop stopped too late.
+    #[test]
+    fn weights_of_six_bits_each_match_oracle() {
+        let mut few = [1i16; 13];
+        few[0] = 64 - 12;
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let rounds = if cfg!(miri) { 150 } else { 4_000 };
+        let mut good = 0;
+        for norm in [&[1i16; 64][..], &few] {
+            let head = fse::write_ncount(norm, 6).unwrap();
+            for round in 0..rounds {
+                let mut b = head.clone();
+                for _ in 0..2 + round % 100 {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    b.push((x >> 32) as u8);
+                }
+                *b.last_mut().unwrap() |= 1;
+                let mut buf = [0u8; 256];
+                let fast = fse::decompress_weights_into(&mut buf, &b, 255);
+                let slow = fse::decompress_weights(&b, 255);
+                assert_eq!(fast.is_ok(), slow.is_ok(), "round {round}");
+                if let (Ok((n, _)), Ok((w, _))) = (fast, slow) {
+                    assert_eq!(&buf[..n], &w[..], "round {round}");
+                    good += 1;
+                }
+            }
+        }
+        assert!(good > rounds, "{good}");
+    }
+
     /// `read_tree_tables` (one weight parse, both tables) must equal the
     /// tables the old two-parse path built: the decode table `read_table`
     /// gives, and an encode table from weights the ALLOCATING oracle decodes.
@@ -4493,7 +4659,7 @@ mod tests {
         let fse_tree = write_tree_fse(&ct.weights_wo_last).expect("FSE tree");
         for (name, desc) in [("raw", &raw), ("fse", &fse_tree)] {
             let (dt, ct2, used) = read_tree_tables(desc).expect(name);
-            let (want_dt, want_used) = read_table(None, desc, true).unwrap();
+            let (want_dt, want_used) = read_table(None, desc, Tables::X2).unwrap();
             assert_eq!(used, want_used, "{name}");
             assert_eq!(dt.table, want_dt.table, "{name}");
             assert_eq!(dt.table_x2, want_dt.table_x2, "{name}");
@@ -4537,7 +4703,7 @@ mod tests {
         let ct = build_ctable(&src).expect("build");
         let raw = write_tree_raw(&ct.weights_wo_last).expect("raw tree");
         assert!(raw[0] >= 128, "direct 4-bit weight header");
-        let (t_raw, n_raw) = read_table(None, &raw, true).expect("read raw tree");
+        let (t_raw, n_raw) = read_table(None, &raw, Tables::X2).expect("read raw tree");
         assert_eq!(n_raw, raw.len());
         let stream = ct.encode_stream(&src).expect("encode");
         let mut out = vec![0u8; src.len()];
@@ -4557,7 +4723,7 @@ mod tests {
             got_w.len(),
             ct.weights_wo_last.len()
         );
-        let (t_fse, n_fse) = read_table(None, &fse, true).expect("read FSE tree");
+        let (t_fse, n_fse) = read_table(None, &fse, Tables::X2).expect("read FSE tree");
         assert_eq!(n_fse, fse.len());
         out.fill(0);
         t_fse
@@ -4566,7 +4732,7 @@ mod tests {
         assert_eq!(out, src);
 
         let chosen = write_tree(&ct).expect("write_tree");
-        read_table(None, &chosen, true).expect("chosen tree");
+        read_table(None, &chosen, Tables::X2).expect("chosen tree");
     }
 
     #[test]

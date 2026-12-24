@@ -55,11 +55,15 @@ pub const K_DEC_SEQ: usize = 6;
 pub const K_HUF_DEC4X: usize = 7;
 /// `huffman::decode_4x_x1` -- BMI2 twin vs baseline.
 pub const K_HUF_DEC4X1: usize = 8;
+/// `huffman::decode_4x` -- `hufasm.rs` vs the Rust decoder, for the sections
+/// that are large enough for it. A dictionary's own table, kept for a section
+/// where a new one would not pay (`WIDE_OVER_X2`), counts as a miss.
+pub const K_HUF_WIDE: usize = 10;
 /// BOTH sides. `xxh64` stripe loop -- AVX2/NEON kernel vs scalar stripes.
 pub const K_XXH_STRIPE: usize = 9;
 
 /// Number of census slots.
-pub const N_SLOTS: usize = 10;
+pub const N_SLOTS: usize = 11;
 
 /// Human names, index-aligned with the `K_*` constants above. `(name, side)`.
 pub const SLOT_NAMES: [(&str, &str); N_SLOTS] = [
@@ -73,6 +77,7 @@ pub const SLOT_NAMES: [(&str, &str); N_SLOTS] = [
     ("huffman decode_4x", "dec"),
     ("huffman decode_4x_x1", "dec"),
     ("xxh64 stripes", "both"),
+    ("huffman wide", "dec"),
 ];
 
 #[cfg(not(feature = "profile"))]
