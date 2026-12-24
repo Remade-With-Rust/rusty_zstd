@@ -349,3 +349,59 @@ fn fse_table_of_one_symbol_is_corrupt() {
     valid("two symbols", &frame(&[31, 1]), None, b"abcdabcd");
     corrupt("one symbol", &frame(&[32]), None, Error::Corruption);
 }
+
+/// 0.4.5: "Both the `Block_Content` and the decompressed size of any block in
+/// the frame must be no larger than `Block_Maximum_Size`." An RLE block's
+/// content is its one byte, so it does not fit a `Block_Maximum_Size` of 0:
+/// a Single_Segment frame whose Frame_Content_Size is 0.
+#[test]
+fn rle_block_content_counts_against_block_maximum_size() {
+    let frame = |fcs: u8, kind: u32, size: usize, body: &[u8]| {
+        let mut f = MAGIC.to_vec();
+        f.extend_from_slice(&[0x20, fcs]); // Single_Segment, 1-byte Frame_Content_Size
+        f.extend_from_slice(&block_header(true, kind, size));
+        f.extend_from_slice(body);
+        f
+    };
+    corrupt(
+        "RLE block of 0 bytes, maximum 0",
+        &frame(0, 1, 0, b"a"),
+        None,
+        Error::BlockTooLarge,
+    );
+    valid(
+        "Raw block of 0 bytes, maximum 0",
+        &frame(0, 0, 0, b""),
+        None,
+        b"",
+    );
+    valid(
+        "RLE block of 1 byte, maximum 1",
+        &frame(1, 1, 1, b"a"),
+        None,
+        b"a",
+    );
+    let mut f = header(10);
+    f.extend_from_slice(&block_header(true, 1, 0));
+    f.push(b'a');
+    valid("RLE block of 0 bytes in a 1 KiB window", &f, None, b"");
+
+    // Finding a frame's size walks its blocks without decoding them, and
+    // checked no RLE block at all: not even one that regenerates too much.
+    corrupt(
+        "RLE block of 2 bytes, maximum 1",
+        &frame(1, 1, 2, b"a"),
+        None,
+        Error::BlockTooLarge,
+    );
+    for (name, f) in [
+        ("of 0 bytes, maximum 0", frame(0, 1, 0, b"a")),
+        ("of 2 bytes, maximum 1", frame(1, 1, 2, b"a")),
+    ] {
+        assert_eq!(
+            rusty_zstd::find_frame_compressed_size(&f),
+            Err(Error::BlockTooLarge),
+            "RLE block {name}"
+        );
+    }
+}

@@ -1094,7 +1094,8 @@ impl Decompressor {
                 self.decoded.extend_from_slice(&self.input[a..b]);
             }
             BlockType::Rle => {
-                if bh.size > block_max {
+                // Its 1 byte of content counts too: see `decode.rs`.
+                if bh.size.max(1) > block_max {
                     return Err(Error::BlockTooLarge);
                 }
                 let b0 = *self
