@@ -11,7 +11,7 @@
 //! Each frame here is built by hand from the RFC alone: a 256 MiB window,
 //! about 128 MiB of history (one raw block of pseudo-random bytes, then RLE
 //! blocks), and one compressed block of two sequences using the predefined
-//! FSE tables. The first sequence is the 58-bit one; the second is varied so
+//! FSE tables, after 43 KB of Raw literals. The first sequence is the 58-bit one; the second is varied so
 //! that the stream length, and with it the alignment the first sequence is
 //! read at, takes all eight values. The expected output is computed by
 //! executing the sequences byte by byte, independently of the decoder.
@@ -25,6 +25,14 @@
 //! default run takes the assembly loop on x86-64 hosts with BMI2 and SSSE3
 //! and the Rust loop everywhere else; with `bench-arms`, `rust_loop_only`
 //! also runs the Rust loop on those hosts.
+//!
+//! The literals are Raw because the assembly loop reads whole 8-byte words
+//! and starts only where its first one lies `PASS_BYTES` (14) or more into
+//! the block. Behind an RLE literals section the sequence stream begins 6
+//! bytes in, a stream of two sequences is too short to make up the rest, and
+//! the Rust loop decoded every one of these frames (0.5.5 and earlier). Each
+//! literal is a different byte from its neighbours, so a literal copied from
+//! the wrong place shows up too.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -207,6 +215,11 @@ struct Case {
     payload_bits: u32,
 }
 
+/// The literal at `i`: consecutive literals differ.
+fn lit_byte(i: usize) -> u8 {
+    ((i as u32).wrapping_mul(0x9E37_79B1) >> 24) as u8
+}
+
 fn build(second: Seq, pick: usize, rand: &[u8]) -> Option<Case> {
     let hist = BLOCK * (1 + RLE_BLOCKS);
     let ll1 = 32768 + 0x2B5F; // code 34: 15 extra bits, lowest one set
@@ -236,14 +249,17 @@ fn build(second: Seq, pick: usize, rand: &[u8]) -> Option<Case> {
     let ml = chain(&mlt, &ml_syms, &mut { pick })?;
     let (stream, payload_bits) = bitstream(&seqs, &ll, &ml, &of, [&llt, &mlt, &oft]);
 
+    let lits: Vec<u8> = (0..lit_total).map(lit_byte).collect();
     let mut body = vec![
-        1 | (3 << 2) | (((lit_total & 0xF) as u8) << 4), // RLE literals, 20-bit size
+        (3 << 2) | (((lit_total & 0xF) as u8) << 4), // Raw literals, 20-bit size
         (lit_total >> 4) as u8,
         (lit_total >> 12) as u8,
-        b'L',
+    ];
+    body.extend_from_slice(&lits);
+    body.extend_from_slice(&[
         2,    // Number_of_Sequences
         0x00, // all three tables Predefined_Mode
-    ];
+    ]);
     body.extend_from_slice(&stream);
 
     let mut frame = 0xFD2F_B528u32.to_le_bytes().to_vec();
@@ -260,8 +276,10 @@ fn build(second: Seq, pick: usize, rand: &[u8]) -> Option<Case> {
     // RFC 8878 3.1.2, executed byte by byte over a virtual output: the random
     // block, then the RLE history, then the tail being built.
     let mut tail: Vec<u8> = Vec::new();
+    let mut lit_at = 0;
     for &(l, m, o) in &seqs {
-        tail.resize(tail.len() + l as usize, b'L');
+        tail.extend_from_slice(&lits[lit_at..lit_at + l as usize]);
+        lit_at += l as usize;
         let off = (o - 3) as usize;
         for _ in 0..m {
             let at = hist + tail.len() - off;
@@ -355,8 +373,17 @@ fn check_all(cases: &[(usize, Seq, Case)], rand: &[u8]) {
     }
 }
 
+/// The sequence-loop arm is process-wide and cargo runs the tests of one
+/// binary in parallel, so each test holds this while it decodes.
+#[cfg(feature = "bench-arms")]
+static ARM: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn fifty_eight_extra_bits_decode_at_every_alignment() {
+    #[cfg(feature = "bench-arms")]
+    let _arm = ARM
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let rand = pseudo_random(BLOCK);
     let cases = cases(&rand);
     if let Some(o) = find_oracle() {
@@ -371,11 +398,13 @@ fn fifty_eight_extra_bits_decode_at_every_alignment() {
 }
 
 /// The same frames through the Rust sequence loop, on a host where the
-/// default run takes the assembly one. The arm is process-wide, so the other
-/// test may run with it too; both loops must pass it.
+/// default run takes the assembly one.
 #[cfg(feature = "bench-arms")]
 #[test]
 fn rust_loop_only() {
+    let _arm = ARM
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     rusty_zstd::set_seqasm_arm(false);
     let rand = pseudo_random(BLOCK);
     let cases = cases(&rand);
