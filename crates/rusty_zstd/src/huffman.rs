@@ -48,9 +48,10 @@ pub(crate) fn tables_for(dst_size: usize, src_size: usize) -> Tables {
     }
 }
 
-/// N13 probe: `[calls, sum of present.len(), sum of present.len()^2]`.
-/// The tree-merge loop is (n-1) iterations of an adaptive sort plus two
-/// `Vec::remove(0)` memmoves, so n^2 is the work proxy.
+/// N13 probe: `[calls, sum of n, sum of n^2]` for n present symbols.
+/// n^2 was the work proxy of the old tree merge ((n-1) adaptive sorts and
+/// `Vec::remove(0)` memmoves). The in-place builder is linear after a radix
+/// sort, so n now measures the work; n^2 stays so older boards compare.
 #[cfg(feature = "profile")]
 pub static N13_STATS: [crate::census64::AtomicU64; 3] = [
     crate::census64::AtomicU64::new(0),
@@ -2177,21 +2178,6 @@ impl HuffCTable {
     }
 }
 
-/// ALLOC-3: hoisted out of `huffman_nbits` so its arena can be leased -- a
-/// thread-local slot cannot name a type declared inside a function body.
-#[cfg(feature = "alloc")]
-struct Node {
-    count: u64,
-    left: usize,
-    right: usize,
-    sym: i16,
-}
-
-crate::scratch::scratch_slot!(SC_PRESENT: u8);
-crate::scratch::scratch_slot!(SC_NODES: Node);
-crate::scratch::scratch_slot!(SC_LEAVES: usize);
-crate::scratch::scratch_slot!(SC_INTERNAL: usize);
-
 #[cfg(feature = "alloc")]
 // `#[inline(never)]`, not `always`: this builds Huffman code lengths from a literal histogram -- ONCE per block,
 // so a call is free at that frequency -- while inlining reproduced its
@@ -2200,184 +2186,176 @@ crate::scratch::scratch_slot!(SC_INTERNAL: usize);
 // shrank `write_sequences` from 12,413 to 2,216 instructions.
 #[inline(never)]
 fn huffman_nbits(freq: &[u32; 256]) -> Result<[u8; 256], Error> {
-    // ALLOC-3: all four of this function's Vecs are pure scratch -- only the
-    // `[u8; 256]` result escapes -- so they recycle per thread. It runs once per
-    // block on the Huffman table-build path.
-    let mut present = crate::scratch::lease(&SC_PRESENT);
-    present.extend(
-        (0..256u16)
-            .filter(|&s| freq[s as usize] > 0)
-            .map(|s| s as u8),
-    );
-    if present.len() < 2 {
+    // P9: the lengths of the same code the two-queue merge built (N13), found
+    // in one array instead of a node arena and a walk of it. Same lengths, so
+    // the same bitstream; `huffman_nbits_tree` in the tests is the old builder,
+    // kept as the oracle.
+    //
+    // The indices below that come from data are masked with `& 255` into
+    // 256-entry arrays: each is below 256 anyway (`n <= 256`), so the mask
+    // changes nothing and the loops carry no bounds checks for them.
+    //
+    // The present symbols with their counts, in symbol order: `count << 8 |
+    // symbol`. Every symbol of a group of eight with any count is written and
+    // only a present one is kept, so the loop has no branch per symbol; small
+    // blocks leave whole groups empty, and those are skipped.
+    let mut key = [0u64; 256];
+    let mut n = 0usize;
+    let max = freq.iter().copied().max().unwrap_or(0);
+    for (g, group) in (0u64..).step_by(8).zip(freq.chunks_exact(8)) {
+        if group.iter().fold(0, |acc, &f| acc | f) == 0 {
+            continue;
+        }
+        for (s, &f) in (g..).zip(group) {
+            key[n & 255] = (u64::from(f) << 8) | s;
+            n += usize::from(f != 0);
+        }
+    }
+    if n < 2 {
         return Err(Error::Corruption);
     }
     let mut nbits = [0u8; 256];
-    // A slice pattern states `len == 2` structurally, so neither index needs
-    // re-proving; the symbols are `u8` and `nbits` is `[u8; 256]`.
-    if let [a, b] = present[..] {
-        nbits[a as usize] = 1;
-        nbits[b as usize] = 1;
+    if n == 2 {
+        nbits[(key[0] & 0xFF) as usize] = 1;
+        nbits[(key[1] & 0xFF) as usize] = 1;
         return Ok(nbits);
     }
-
-    let mut nodes = crate::scratch::lease(&SC_NODES);
-    nodes.extend(present.iter().map(|&s| Node {
-        count: u64::from(freq[s as usize]),
-        left: usize::MAX,
-        right: usize::MAX,
-        sym: i16::from(s),
-    }));
     #[cfg(feature = "profile")]
     {
-        // N13 probe: the loop is (n-1) iterations of [adaptive sort of `active`]
-        // + two `Vec::remove(0)` memmoves, so the work proxy is n^2.
-        let n = nodes.len() as u64;
+        // N13 probe: calls, symbols and symbols squared (see `N13_STATS`).
+        let m = n as u64;
         N13_STATS[0].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        N13_STATS[1].fetch_add(n, core::sync::atomic::Ordering::Relaxed);
-        N13_STATS[2].fetch_add(n * n, core::sync::atomic::Ordering::Relaxed);
+        N13_STATS[1].fetch_add(m, core::sync::atomic::Ordering::Relaxed);
+        N13_STATS[2].fetch_add(m * m, core::sync::atomic::Ordering::Relaxed);
     }
-    // N13 (inline-execution): the TWO-QUEUE Huffman merge.
-    //
-    // (The `active: Vec<usize>` work list the original merge sorted in place is
-    // gone with it -- one `Vec` allocation per block that nothing had read
-    // since the two-queue rewrite landed.)
-    //
-    // The original re-sorted `active` on EVERY iteration and then paid two
-    // O(len) `Vec::remove(0)` memmoves -- (n-1) iterations of O(n) work.
-    // Measured: mean alphabet 164-172 symbols, **sum(n^2) = 23.8M-29.1M element
-    // operations per 88 MiB encoded**, in a stage that is 86.7% of encode at L1
-    // on `x-ray`. The textbook fix sorts the leaves ONCE and then merges in
-    // O(n): ~29.1M -> ~1.1M.
-    //
-    // It works because BOTH queues are monotone:
-    //   * leaves, sorted ascending once;
-    //   * internal nodes in creation order -- each parent's count is the sum of
-    //     the two smallest then available, and that sequence is non-decreasing.
-    //     (If step k takes x <= y and emits s = x+y, every survivor is >= y and
-    //     s >= y, so step k+1 takes x',y' >= y and emits s' >= 2y >= s.)
-    //
-    // **The tie rule is what makes this byte-identical, and it is not
-    // arbitrary.** The old code stable-sorted the live region, so equal counts
-    // kept their pre-sort order. A leaf still live was in the array before any
-    // internal node was appended, so on a tie the LEAF came first; and among
-    // internal nodes the earlier-created one came first, because it was appended
-    // first and every later sort was stable. That is exactly "prefer the leaf on
-    // a tie, otherwise FIFO" -- `l <= x` below, not `l < x`.
-    //
-    // Gated on the byte-identity table: any tie drift changes code lengths and
-    // therefore the bitstream, and would show up immediately.
-    fn pop_min(
-        nodes: &[Node],
-        leaves: &[usize],
-        li: &mut usize,
-        internal: &[usize],
-        ii: &mut usize,
-    ) -> Option<usize> {
-        // WIN: carry the node index OUT of the `get`, instead of re-indexing.
-        // Each arm below used to do `leaves[*li]` / `internal[*ii]` after the
-        // `.get()` above had already proven that exact index valid and fetched
-        // it -- so the same element was located twice and the second lookup
-        // paid a bounds check the first had already discharged. Threading the
-        // index through the `Option` removes both checks and their panic pads.
-        // Byte-identical by construction: same values, same tie rule, same
-        // order -- and the tie rule is what the bitstream depends on.
-        let lc = leaves
-            .get(*li)
-            .and_then(|&i| nodes.get(i).map(|n| (n.count, i)));
-        let ic = internal
-            .get(*ii)
-            .and_then(|&i| nodes.get(i).map(|n| (n.count, i)));
-        match (lc, ic) {
-            // `<=`: the leaf wins a tie. See the tie-rule note above.
-            (Some((l, leaf)), Some((x, _))) if l <= x => {
-                *li += 1;
-                Some(leaf)
-            }
-            (Some(_), Some((_, node))) | (None, Some((_, node))) => {
-                *ii += 1;
-                Some(node)
-            }
-            (Some((_, leaf)), None) => {
-                *li += 1;
-                Some(leaf)
-            }
-            (None, None) => None,
-        }
+    // `a`: the leaves' weights, lightest first, ties in symbol order -- the
+    // order the merge takes them in. `key` keeps their symbols.
+    let mut a = [0u64; 256];
+    sort_by_count(&mut key, &mut a, n, max);
+    for (w, &k) in a.iter_mut().zip(&key[..n]) {
+        *w = k >> 8;
     }
 
-    // ONE stable sort, ascending by count, ties left in symbol order -- which is
-    // precisely the order the old first iteration produced.
+    // Moffat and Katajainen, "In-Place Calculation of Minimum-Redundancy
+    // Codes" (WADS 1995). Phase 1 is the two-queue merge: leaves from
+    // `leaf` on, internal nodes from `root` up to `next`, each internal node's
+    // weight stored at its own index until a parent takes it, which then
+    // stores the parent's index there. A leaf's slot is free by the time
+    // `next` reaches it, because two items go into every node.
     //
-    // As an UNSTABLE sort of `count << 8 | i`: the low byte is the leaf's own
-    // position (at most 256 leaves here, one per present symbol), so no two
-    // keys tie, and ascending keys are ascending counts with ties in position
-    // order -- exactly the stable sort's permutation. The stable
-    // `sort_by_key`, reaching each count through `nodes.get(i)`, ran ~47K
-    // instructions per table (callgrind, mozilla L1: 17.4M in the sort
-    // routines for 371 tables).
-    let mut leaves = crate::scratch::lease(&SC_LEAVES);
-    let mut keys = [0u64; 256];
-    let nl = nodes.len().min(256);
-    debug_assert!(nodes.len() <= 256);
-    for ((k, n), i) in keys.iter_mut().zip(nodes.iter()).zip(0u64..) {
-        *k = (n.count << 8) | i;
-    }
-    keys[..nl].sort_unstable();
-    leaves.extend(keys[..nl].iter().map(|&k| (k & 0xFF) as usize));
-    let mut internal = crate::scratch::lease(&SC_INTERNAL);
-    let (mut li, mut ii) = (0usize, 0usize);
-
-    while (leaves.len() - li) + (internal.len() - ii) > 1 {
-        let a = pop_min(&nodes, &leaves, &mut li, &internal, &mut ii).ok_or(Error::Corruption)?;
-        let b = pop_min(&nodes, &leaves, &mut li, &internal, &mut ii).ok_or(Error::Corruption)?;
-        let (ca, cb) = match (nodes.get(a), nodes.get(b)) {
-            (Some(x), Some(y)) => (x.count, y.count),
-            _ => return Err(Error::Corruption),
+    // The tie rule is N13's: on equal weights the LEAF is taken (the internal
+    // node only when it is strictly lighter). The queues are otherwise FIFO,
+    // so this is the same tree, node for node.
+    //
+    // The picks are branches. Taken as masks instead they ran no mispredicts
+    // under cachegrind but some 27 instructions each on one serial chain, and
+    // were 20% slower by the clock on 20,000 histograms of 100 B to 4 KiB
+    // windows.
+    a[0] += a[1];
+    let (mut root, mut leaf) = (0usize, 2usize);
+    for next in 1..n - 1 {
+        // `root < next` holds for the first pick: the node made in the step
+        // before has no parent yet.
+        let w = if leaf >= n || a[root & 255] < a[leaf & 255] {
+            let w = a[root & 255];
+            a[root & 255] = next as u64;
+            root += 1;
+            w
+        } else {
+            leaf += 1;
+            a[(leaf - 1) & 255]
         };
-        let parent = nodes.len();
-        nodes.push(Node {
-            count: ca + cb,
-            left: a,
-            right: b,
-            sym: -1,
-        });
-        internal.push(parent);
+        let v = if leaf >= n || (root < next && a[root & 255] < a[leaf & 255]) {
+            let v = a[root & 255];
+            a[root & 255] = next as u64;
+            root += 1;
+            v
+        } else {
+            leaf += 1;
+            a[(leaf - 1) & 255]
+        };
+        a[next & 255] = w + v;
     }
-
-    /// LEFT CHECKED, deliberately. This walks a node ARENA by indices stored in
-    /// the nodes themselves (`left`/`right`), so its invariant lives in the tree
-    /// construction above rather than in any local guard. Proving it means
-    /// auditing every push into `nodes`, and the function runs once per BLOCK on
-    /// the table-build path -- not per literal. The two checks stay until the
-    /// arena invariant is written down and tested, not before.
-    fn walk(nodes: &[Node], i: usize, depth: u8, nbits: &mut [u8; 256]) {
-        // This walks a node ARENA by indices stored in the nodes themselves, so
-        // its invariant lives in the construction above rather than in any local
-        // guard. Rather than assert an arena invariant I have not proven, take
-        // the checked accessors: `get`/`get_mut` cost the same compare the panic
-        // path did but cannot abort, so a malformed arena degrades to a
-        // truncated walk instead of a crash. Safe, and no `unsafe`.
-        let Some(node) = nodes.get(i) else { return };
-        if node.sym >= 0 {
-            if let Some(slot) = nbits.get_mut(node.sym as usize) {
-                *slot = depth.max(1);
-            }
-            return;
+    // Phase 2: each internal node's depth, from the root (node n - 2) down.
+    // A parent's index is above its child's, so it already holds a depth.
+    a[(n - 2) & 255] = 0;
+    for next in (0..n - 2).rev() {
+        a[next & 255] = a[(a[next & 255] as usize) & 255] + 1;
+    }
+    // Phase 3: the leaves' depths. The `inner[d]` internal nodes at depth d
+    // have `2 * inner[d]` children at depth d + 1, and those that are not
+    // internal are leaves. A lighter leaf is never shallower in this tree
+    // (both queues are taken in order), so the leaves take the depths
+    // heaviest first: these are the depths a walk of the tree finds.
+    let mut inner = [0u16; 256];
+    for &d in &a[..n - 1] {
+        inner[(d as usize) & 255] += 1;
+    }
+    // Node 0 is the parent of the two lightest leaves: the deepest internal
+    // node, one level above the deepest leaves.
+    let deepest_inner = a[0] as usize;
+    let mut next = n;
+    for d in 1..=deepest_inner + 1 {
+        let leaves = 2 * usize::from(inner[(d - 1) & 255]) - usize::from(inner[d & 255]);
+        let lo = next.saturating_sub(leaves);
+        for w in &mut a[lo..next] {
+            *w = d as u64;
         }
-        walk(nodes, node.left, depth.saturating_add(1), nbits);
-        walk(nodes, node.right, depth.saturating_add(1), nbits);
+        next = lo;
     }
-    // The loop above exits only at `len <= 1`, and `present.len() > 2` got us
-    // here, so exactly one root remains -- taken through `first()` regardless.
-    // N13: exactly one element survives, in one of the two queues.
-    let root = match (leaves.get(li), internal.get(ii)) {
-        (Some(&r), None) | (None, Some(&r)) => r,
-        _ => return Err(Error::Corruption),
-    };
-    walk(&nodes, root, 0, &mut nbits);
-    limit_nbits(&mut nbits, &present, MAX_BITS);
+    if next != 0 {
+        return Err(Error::Corruption);
+    }
+    for (&k, &d) in key[..n].iter().zip(&a[..n]) {
+        // At most n - 1 <= 255 bits: the deepest a tree of n leaves can be.
+        nbits[(k & 0xFF) as usize] = d as u8;
+    }
+    // The lightest leaf is the deepest. A tree no deeper than the cap is a
+    // complete code within it, which `limit_nbits` would return unchanged.
+    if a[0] > u64::from(MAX_BITS) {
+        let mut present = [0u8; 256];
+        let mut m = 0usize;
+        for (s, &f) in (0u8..=255).zip(freq.iter()) {
+            present[m & 255] = s;
+            m += usize::from(f != 0);
+        }
+        limit_nbits(&mut nbits, &present[..m], MAX_BITS);
+    }
     Ok(nbits)
+}
+
+/// Sort the first `n` keys (`count << 8 | symbol`, in symbol order) by count,
+/// keeping symbol order among equal counts: a least-significant-digit radix
+/// sort over the count's bytes, one stable pass per byte up to the largest
+/// count's last. `tmp` is scratch.
+#[cfg(feature = "alloc")]
+fn sort_by_count(key: &mut [u64; 256], tmp: &mut [u64; 256], n: usize, max: u32) {
+    let mut shift = 8u32;
+    let mut rest = max;
+    while rest != 0 {
+        // At most 256 keys, so a bucket's count and offset fit in a u16.
+        let mut hist = [0u16; 256];
+        for &k in &key[..n] {
+            hist[((k >> shift) & 0xFF) as usize] += 1;
+        }
+        // Only the buckets up to the largest count's digit can be non-empty
+        // in the last pass.
+        let top = if rest < 256 { rest as usize } else { 255 };
+        let mut sum = 0u16;
+        for h in &mut hist[..=top] {
+            let c = *h;
+            *h = sum;
+            sum += c;
+        }
+        for &k in &key[..n] {
+            let d = ((k >> shift) & 0xFF) as usize;
+            tmp[usize::from(hist[d]) & 255] = k;
+            hist[d] += 1;
+        }
+        key[..n].copy_from_slice(&tmp[..n]);
+        rest >>= 8;
+        shift += 8;
+    }
 }
 
 /// E12 ceiling probe: `(calls, total inner-scan element visits, adjustment steps)`.
@@ -4595,6 +4573,167 @@ mod tests {
             let a = huffman_nbits(&freq).expect("tree");
             assert!(a.iter().all(|&v| v <= MAX_BITS));
         }
+    }
+
+    /// The builder P9 replaced (N13's two-queue merge over a node arena, then a
+    /// walk of the tree for the depths), kept as the definition of the lengths
+    /// `huffman_nbits` must give. Plain `Vec`s instead of leased scratch; the
+    /// merge, its tie rule and the walk are as they were.
+    fn huffman_nbits_tree(freq: &[u32; 256]) -> Result<[u8; 256], Error> {
+        struct Node {
+            count: u64,
+            left: usize,
+            right: usize,
+            sym: i16,
+        }
+        let present: Vec<u8> = (0..256u16)
+            .filter(|&s| freq[s as usize] > 0)
+            .map(|s| s as u8)
+            .collect();
+        if present.len() < 2 {
+            return Err(Error::Corruption);
+        }
+        let mut nbits = [0u8; 256];
+        if let [a, b] = present[..] {
+            nbits[a as usize] = 1;
+            nbits[b as usize] = 1;
+            return Ok(nbits);
+        }
+        let mut nodes: Vec<Node> = present
+            .iter()
+            .map(|&s| Node {
+                count: u64::from(freq[s as usize]),
+                left: usize::MAX,
+                right: usize::MAX,
+                sym: i16::from(s),
+            })
+            .collect();
+        // Ascending by count, ties in symbol order.
+        let mut leaves: Vec<usize> = (0..nodes.len()).collect();
+        leaves.sort_by_key(|&i| nodes[i].count);
+        let mut internal: Vec<usize> = Vec::new();
+        let (mut li, mut ii) = (0usize, 0usize);
+        // The leaf wins a tie; each queue is FIFO.
+        let pop = |nodes: &[Node], li: &mut usize, ii: &mut usize, internal: &[usize]| {
+            let l = leaves.get(*li).map(|&i| (nodes[i].count, i));
+            let x = internal.get(*ii).map(|&i| (nodes[i].count, i));
+            match (l, x) {
+                (Some((lc, leaf)), Some((xc, _))) if lc <= xc => {
+                    *li += 1;
+                    leaf
+                }
+                (_, Some((_, node))) => {
+                    *ii += 1;
+                    node
+                }
+                (Some((_, leaf)), None) => {
+                    *li += 1;
+                    leaf
+                }
+                (None, None) => unreachable!(),
+            }
+        };
+        while (leaves.len() - li) + (internal.len() - ii) > 1 {
+            let a = pop(&nodes, &mut li, &mut ii, &internal);
+            let b = pop(&nodes, &mut li, &mut ii, &internal);
+            let count = nodes[a].count + nodes[b].count;
+            internal.push(nodes.len());
+            nodes.push(Node {
+                count,
+                left: a,
+                right: b,
+                sym: -1,
+            });
+        }
+        fn walk(nodes: &[Node], i: usize, depth: u8, nbits: &mut [u8; 256]) {
+            let node = &nodes[i];
+            if node.sym >= 0 {
+                nbits[node.sym as usize] = depth.max(1);
+                return;
+            }
+            walk(nodes, node.left, depth.saturating_add(1), nbits);
+            walk(nodes, node.right, depth.saturating_add(1), nbits);
+        }
+        let root = *internal.last().expect("n > 2 makes a node");
+        walk(&nodes, root, 0, &mut nbits);
+        limit_nbits(&mut nbits, &present, MAX_BITS);
+        Ok(nbits)
+    }
+
+    /// P9: the in-place builder gives the tree builder's lengths, on
+    /// histograms made to tie (few distinct counts), to go deep (geometric
+    /// and Fibonacci counts, which need the length limit), to fill every
+    /// symbol, to have two or three symbols, and to need every byte of the
+    /// radix sort: counts up to u32::MAX, so all four passes run. A dictionary's
+    /// literal counts are saturating sums over its samples and can get there.
+    #[test]
+    fn nbits_in_place_match_the_tree() {
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let mut checked = 0;
+        for case in 0..6000u32 {
+            let mut freq = [0u32; 256];
+            let alpha = match case % 5 {
+                0 => 2 + (next() % 3) as usize,
+                1 => 256,
+                _ => 2 + (next() % 255) as usize,
+            };
+            let syms: Vec<usize> = if alpha == 256 {
+                (0..256).collect()
+            } else {
+                (0..alpha).map(|_| (next() % 256) as usize).collect()
+            };
+            let kind = (case / 5) % 6;
+            // Below 2^24 the sort takes three passes; past it, four.
+            let cap = if case % 2 == 0 {
+                u32::MAX / 256
+            } else {
+                u32::MAX
+            };
+            let (mut f0, mut f1) = (1u64, 1u64);
+            for (j, &s) in syms.iter().enumerate() {
+                freq[s] = match kind {
+                    // Ties: a handful of distinct counts.
+                    0 => 1 + (next() % 3) as u32,
+                    // Small blocks' spread.
+                    1 => 1 + (next() % 200) as u32,
+                    // Geometric: deep trees.
+                    2 => 1 + (1u32 << (j % 24)) / (1 + (next() % 3) as u32),
+                    // Fibonacci: the deepest trees for their total.
+                    3 => {
+                        let f = f0;
+                        (f0, f1) = (f1, f0.saturating_add(f1));
+                        f.min(u64::from(cap)) as u32
+                    }
+                    // Large counts: three radix passes, or all four.
+                    4 => (next() % u64::from(cap)) as u32 + 1,
+                    // A 128 KiB block's worth, skewed.
+                    _ => 1 + (next() % (1 + (next() % 4096))) as u32,
+                };
+            }
+            let got = huffman_nbits(&freq);
+            let want = huffman_nbits_tree(&freq);
+            assert_eq!(got, want, "case {case}, kind {kind}, alpha {alpha}");
+            checked += usize::from(want.is_ok());
+        }
+        assert!(checked > 5000);
+        // The top of the range: every count u32::MAX, and one among ones.
+        let mut top = [u32::MAX; 256];
+        assert_eq!(huffman_nbits(&top), huffman_nbits_tree(&top));
+        top = [1; 256];
+        top[200] = u32::MAX;
+        assert_eq!(huffman_nbits(&top), huffman_nbits_tree(&top));
+        // Fewer than two symbols: both refuse.
+        let mut one = [0u32; 256];
+        assert!(huffman_nbits(&one).is_err());
+        one[7] = 9;
+        assert!(huffman_nbits(&one).is_err());
+        assert!(huffman_nbits_tree(&one).is_err());
     }
 
     #[test]

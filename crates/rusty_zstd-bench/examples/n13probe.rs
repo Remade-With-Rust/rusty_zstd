@@ -1,4 +1,6 @@
 //! N13 ceiling probe: is `huffman_nbits`'s O(n^2) tree merge worth replacing?
+//! It was: the in-place builder replaced the merge. Its work is now linear in
+//! n (`mean n`); `sum n^2` stays so older boards compare.
 const IDS:&[&str]=&["dickens","mozilla","samba","webster","x-ray","nci","xml","osdb","reymont","sao","mr","ooffice"];
 fn load(id:&str)->Option<Vec<u8>>{
     std::fs::read(format!("corpora/data/generated/{id}"))
