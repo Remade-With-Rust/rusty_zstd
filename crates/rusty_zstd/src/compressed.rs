@@ -1050,9 +1050,6 @@ fn decode_sequences_inner<const ASM: bool>(
     // update (subtract + spill store) is gone. The tier test `lit_rem >= 16`
     // becomes a guard compare against `lit_guard`, and the slow arm derives
     // the remaining count from the pointers when it needs it.
-    // SAFETY: `lit_pos <= lits_len`, so the offset is in bounds.
-    #[allow(unsafe_code)]
-    let mut lit_p = unsafe { padded_literals.as_ptr().add(lit_pos) };
     let lit_start = padded_literals.as_ptr();
     // Wrapping on tiny buffers; the fused wrapping compare handles it.
     let lit_guard = lits_len.wrapping_sub(16);
@@ -1324,6 +1321,17 @@ fn decode_sequences_inner<const ASM: bool>(
         // decode, exactly as the classic loop skips it).
         d11_exec!(c_lit, c_off, c_mat);
     }
+    // The literal cursor is taken HERE, after the D10 and D11 arms above:
+    // they advance `lit_pos` (through `copy_literals_hot`), and the exit
+    // below rebuilds `lit_pos` FROM `lit_p`. Taken before them, an armed run
+    // copied every literal a second time at the tail, and the block failed
+    // its budget check (or, with budget to spare, decoded to the wrong
+    // bytes). Both arms are `profile`-only; in other builds `lit_pos` is
+    // still 0 here.
+    // SAFETY: `lit_pos <= lits_len` (`copy_literals_hot` rejects a length
+    // past the end before advancing it), so the offset is in bounds.
+    #[allow(unsafe_code)]
+    let mut lit_p = unsafe { padded_literals.as_ptr().add(lit_pos) };
     // COPYMATCH-III WIN 1 -- the loop runs on RAW CURSORS, C's `op`/`oend`
     // discipline. The emitted asm showed `out` living behind TWO levels of
     // indirection (`344(%rbp)` -> Vec -> `8`/`16(%rdx)`), its `ptr` and `len`
