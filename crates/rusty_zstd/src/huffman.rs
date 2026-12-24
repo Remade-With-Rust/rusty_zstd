@@ -1,6 +1,6 @@
 //! Huffman tree description and stream decode (RFC 8878 section 4.2).
 
-use crate::bit::BitRev;
+use crate::bit::{BitRev, SeqBits};
 use crate::error::Error;
 use crate::fse;
 
@@ -839,6 +839,36 @@ impl HuffmanTable {
         let mask = dt.len() - 1;
         let n = d0.len().min(d1.len()).min(d2.len()).min(d3.len());
         let mut i = 0usize;
+        // Until a stream comes within 8 bytes of its start: five symbols of at
+        // most 11 bits from every 56-bit refill, on the reader whose word does
+        // not move. The loops below finish from exactly where this stops.
+        if max <= X1_BLIND_BITS {
+            let mut q0 = SeqBits::from_rev(&b0);
+            let mut q1 = SeqBits::from_rev(&b1);
+            let mut q2 = SeqBits::from_rev(&b2);
+            let mut q3 = SeqBits::from_rev(&b3);
+            while i + 5 <= n && q0.roomy() && q1.roomy() && q2.roomy() && q3.roomy() {
+                q0.refill();
+                q1.refill();
+                q2.refill();
+                q3.refill();
+                for k in i..i + 5 {
+                    // SAFETY: `k < i + 5 <= n`, the shortest output's length.
+                    #[allow(unsafe_code)]
+                    unsafe {
+                        *d0.get_unchecked_mut(k) = x1_sym(&mut q0, dt, mask, max);
+                        *d1.get_unchecked_mut(k) = x1_sym(&mut q1, dt, mask, max);
+                        *d2.get_unchecked_mut(k) = x1_sym(&mut q2, dt, mask, max);
+                        *d3.get_unchecked_mut(k) = x1_sym(&mut q3, dt, mask, max);
+                    }
+                }
+                i += 5;
+            }
+            b0 = q0.into_rev();
+            b1 = q1.into_rev();
+            b2 = q2.into_rev();
+            b3 = q3.into_rev();
+        }
         // D9 REVERTED -- see the ledger. The census that justified deleting
         // this loop was wrong by 16x.
         while i + 4 <= n {
@@ -883,6 +913,25 @@ impl HuffmanTable {
         self.decode_into_x1(&mut b3, &mut d3[n..])?;
         Ok(())
     }
+}
+
+/// Longest code the blind X1 loops take: five of them fit a 56-bit refill.
+const X1_BLIND_BITS: u32 = 11;
+
+/// One X1 symbol. The caller has at least `max` unread bits in the word.
+///
+/// No test for a zero length: `table_from_weights` accepts only weights whose
+/// codes fill the table completely, so every slot was written with a length
+/// of at least 1 (`write_x2` rests on the same fact).
+#[inline(always)]
+fn x1_sym(q: &mut SeqBits<'_>, dt: &[u16], mask: usize, max: u32) -> u8 {
+    debug_assert!(!dt.is_empty() && mask == dt.len() - 1);
+    // SAFETY: masked to the table's power-of-two length.
+    #[allow(unsafe_code)]
+    let e = *unsafe { dt.get_unchecked(q.peek(max) as usize & mask) };
+    debug_assert!(e >> 8 != 0);
+    q.consume(u32::from(e >> 8));
+    e as u8
 }
 
 /// Parse Huffman_Tree_Description at the start of `src`. Returns (table, bytes used).
@@ -1436,40 +1485,37 @@ const ALGO_TIME: [(u32, u32, u32, u32); 16] = [
 fn x2_from_x1_into(recycle: Vec<u32>, table: &[u16], table_log: u8) -> Vec<u32> {
     let n = table.len();
     let log = u32::from(table_log);
-    let mut min_nbits = log;
-    for &e in table {
-        let nb = u32::from(e >> 8);
-        if nb > 0 && nb < min_nbits {
-            min_nbits = nb;
-        }
-    }
-    let mask = n.saturating_sub(1);
+    debug_assert_eq!(n, 1usize << log);
     let mut out = recycle;
     out.clear();
-    out.resize(n, 0);
-    for (val, slot) in out.iter_mut().enumerate() {
-        // SAFETY: `out` is `vec![0u32; n]` with `n == table.len()`, so the
-        // enumeration index is in range for `table` by construction.
-        debug_assert!(val < table.len());
-        #[allow(unsafe_code)]
-        let e1 = *unsafe { table.get_unchecked(val) };
-        let s1 = u32::from(e1 as u8);
+    // Filled run by run. A code of `n1` bits owns `2^(log - n1)` consecutive
+    // slots; they share the first symbol and differ only in the bits after
+    // it, which index the table at stride `2^n1`. Deciding all of that again
+    // for each of 2,048 slots was most of this function.
+    let mut at = 0usize;
+    while let Some(&e1) = table.get(at) {
         let n1 = u32::from(e1 >> 8);
         let leftover = log.saturating_sub(n1);
-        if n1 == 0 || leftover < min_nbits {
-            *slot = s1 | (n1 << 16) | (1 << 24);
-            continue;
+        let run = 1usize << leftover;
+        // `symbol | nbits << 16`; one symbol unless a second code also fits.
+        let first = u32::from(e1 & 0xff) | (n1 << 16);
+        // An X1 entry is `symbol | nbits << 8`, so shifted up by 8 it lands on
+        // the second symbol and ADDS its length to the first's: the pair is
+        // one shift and one add. It fits while its length is <= `leftover`.
+        let limit = (leftover + 1) << 8;
+        // `table` is complete, so `at` is always the start of a run and the
+        // take()s bound a malformed one rather than indexing past it.
+        for &e2 in table.iter().step_by(1usize << n1).take(run) {
+            let e2 = u32::from(e2);
+            out.push(if e2 < limit {
+                first + (e2 << 8) + (2 << 24)
+            } else {
+                first + (1 << 24)
+            });
         }
-        let second_index = (val & ((1usize << leftover) - 1)) << n1;
-        let e2 = table[second_index & mask];
-        let s2 = u32::from(e2 as u8);
-        let n2 = u32::from(e2 >> 8);
-        if n2 == 0 || n2 > leftover {
-            *slot = s1 | (n1 << 16) | (1 << 24);
-        } else {
-            *slot = s1 | (s2 << 8) | ((n1 + n2) << 16) | (2 << 24);
-        }
+        at += run;
     }
+    debug_assert_eq!(out.len(), n);
     out
 }
 
@@ -3780,6 +3826,71 @@ mod tests {
         assert_eq!(out, src);
         let (sec, _) = encode_literals_section(&src, None).expect("section");
         assert_eq!(sec[0] & 3, 2, "fox text should still Huffman");
+    }
+
+    /// The X2 build before it worked by runs, kept as the oracle.
+    fn x2_slot_by_slot(table: &[u16], table_log: u8) -> Vec<u32> {
+        let n = table.len();
+        let log = u32::from(table_log);
+        let mut min_nbits = log;
+        for &e in table {
+            let nb = u32::from(e >> 8);
+            if nb > 0 && nb < min_nbits {
+                min_nbits = nb;
+            }
+        }
+        let mask = n.saturating_sub(1);
+        let mut out = vec![0u32; n];
+        for (val, slot) in out.iter_mut().enumerate() {
+            let e1 = table[val];
+            let s1 = u32::from(e1 as u8);
+            let n1 = u32::from(e1 >> 8);
+            let leftover = log.saturating_sub(n1);
+            if n1 == 0 || leftover < min_nbits {
+                *slot = s1 | (n1 << 16) | (1 << 24);
+                continue;
+            }
+            let second_index = (val & ((1usize << leftover) - 1)) << n1;
+            let e2 = table[second_index & mask];
+            let s2 = u32::from(e2 as u8);
+            let n2 = u32::from(e2 >> 8);
+            if n2 == 0 || n2 > leftover {
+                *slot = s1 | (n1 << 16) | (1 << 24);
+            } else {
+                *slot = s1 | (s2 << 8) | ((n1 + n2) << 16) | (2 << 24);
+            }
+        }
+        out
+    }
+
+    /// The run-by-run X2 build equals the slot-by-slot one, for every table
+    /// size and for shallow, deep and lopsided codes.
+    #[test]
+    fn x2_build_by_runs_matches_slot_by_slot() {
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let mut seen = [0u32; 13];
+        for round in 0..600 {
+            let nsym = 2 + (round * 7) % 255;
+            let skew = round % 9;
+            let mut src = Vec::new();
+            for s in 0..nsym {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                let times = 1 + (x % 5) as usize + ((400usize >> (s.min(8) * skew / 4)) & 511);
+                src.extend(core::iter::repeat_n(s as u8, times));
+            }
+            let Ok(ct) = build_ctable(&src) else { continue };
+            let Ok(tree) = write_tree(&ct) else { continue };
+            let (t, _) = read_table(None, &tree, false).expect("own tree");
+            seen[t.max_bits as usize] += 1;
+            let got = x2_from_x1_into(vec![7; 3], &t.table, t.max_bits);
+            assert_eq!(got, x2_slot_by_slot(&t.table, t.max_bits), "round {round}");
+            let (wide, log) = upsample_dtable(t.table.clone(), t.max_bits);
+            let got = x2_from_x1_into(Vec::new(), &wide, log);
+            assert_eq!(got, x2_slot_by_slot(&wide, log), "round {round} upsampled");
+        }
+        assert!(seen.iter().filter(|&&c| c > 0).count() >= 4, "{seen:?}");
     }
 
     /// `ensure_x2` on an X1-only table must produce exactly the tables the

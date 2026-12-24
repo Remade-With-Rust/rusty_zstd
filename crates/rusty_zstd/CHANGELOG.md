@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.5.3](https://github.com/Remade-With-Rust/rusty_zstd/compare/rusty_zstd-v0.5.2...rusty_zstd-v0.5.3) - 2026-12-23
 
-Decoding on small heaps. Everything here starts from
+Decoding on small heaps, and faster decoding. The first half starts from
 [#43](https://github.com/Remade-With-Rust/rusty_zstd/issues/43), reported by
 [@rickeyski](https://github.com/rickeyski) from an ESP32 with the failing
 sizes, the inputs and the missing documentation all named. Thank you.
@@ -35,6 +35,23 @@ byte-identical to 0.5.2.
 
 ### Performance
 
+One-shot decode of the first 8 MiB of five silesia files (L3) is 25-64%
+faster than 0.5.2, streaming decode 16-40%, and 4 KiB rows about 19%; 256-byte
+rows are level (+2-3%). x86-64, one core, two runs on different cores. Part of
+the one-shot gain on xml, samba and mozilla is the reallocation below; the
+rest is 21% fewer instructions executed (callgrind, eleven inputs, 15-25%):
+
+- *(decode)* the sequence loop reads bits without moving its 64-bit word: a
+  read is subtract, shift, mask, where it was a zero test, two guarded shifts
+  and a saturating add. One refill a sequence, not two (-11.9%)
+- *(decode)* the loop carries table entries instead of the states that index
+  them, and stops re-proving bit counts the tables bound (-3.7%)
+- *(decode)* the output and literal limits are fixed addresses, not running
+  counts (-2.0%)
+- *(decode)* the single-symbol four-stream Huffman loop uses the same reader,
+  five symbols a refill instead of four (-3.5%; -10.7% on 1 KiB rows)
+- *(decode)* the two-symbol Huffman table is built by runs of slots that share
+  a first symbol, not slot by slot (-1.1%; -4.8% on nci at L19)
 - *(decode)* the same oversized reserve made a frame whose last block was short
   reallocate and copy its whole output, and return it in a buffer twice the
   size. One-shot decode of silesia's xml, samba and mozilla (first 8 MiB, L3)

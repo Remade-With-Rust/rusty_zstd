@@ -5,7 +5,7 @@
 
 //! Compressed block: literals, sequences, match copy.
 
-use crate::bit::BitRev;
+use crate::bit::{BitRev, SeqBits};
 use crate::error::Error;
 use crate::fse::{self, FseTable};
 use crate::grow::{grow, try_to_vec};
@@ -581,6 +581,16 @@ pub(crate) const ML_BITS: [u8; 53] = [
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     1, 1, 1, 1, 2, 2, 3, 3, 4, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
 ];
+
+/// Most bits the three FSE state updates of one sequence read: LL and ML
+/// tables have at most 9 bits of accuracy, OF 8 (`seq_table`'s limits).
+const SEQ_STATE_BITS: i32 = 9 + 9 + 8;
+
+/// `FseTable::advance_w` on the sequence loop's reader.
+#[inline(always)]
+fn fse_next(w: u32, sb: &mut SeqBits<'_>) -> u16 {
+    fse::fse_baseline(w).wrapping_add(sb.read(u32::from(fse::fse_nbits(w))) as u16)
+}
 
 /// WIN 3 -- LL/ML baseline and extra-bits packed into ONE u32 table each.
 ///
@@ -1309,6 +1319,13 @@ fn decode_sequences_inner(
     let mut base = out.as_mut_ptr();
     #[allow(unsafe_code)]
     let mut op = unsafe { base.add(out.len()) };
+    // The budget as an ADDRESS: where this block's output must end. `op` moves
+    // by exactly what each sequence spends, so the end never changes, where a
+    // running count was loaded, reduced and stored on every sequence.
+    let mut op_end = (op as usize).wrapping_add(budget);
+    // Likewise the literal bound: the last address a 16-byte literal load may
+    // start at (below `lit_start`, so never reached, when there are fewer).
+    let lit_last = (lit_start as usize).wrapping_add(lit_guard);
     macro_rules! publish {
         () => {{
             // SAFETY: `dst` counts only initialised bytes (every tier writes
@@ -1322,20 +1339,33 @@ fn decode_sequences_inner(
     }
     macro_rules! refetch {
         () => {{
+            let old = base as usize;
             base = out.as_mut_ptr();
+            op_end = op_end.wrapping_sub(old).wrapping_add(base as usize);
             #[allow(unsafe_code)]
             unsafe {
                 op = base.add(out.len());
             }
         }};
     }
+    // From here the block is read through `SeqBits` (see its doc): the paths
+    // above either consumed every sequence or none, so `br` is untouched.
+    let ran_classic = rem != 0;
+    let mut sb = SeqBits::from_rev(&br);
+    if ran_classic {
+        // Not otherwise: after a path that reloaded `br`, its counter may be 0
+        // and `refill`'s precondition with it.
+        sb.refill();
+    }
+    // The loop carries the three table ENTRIES, not the states that index
+    // them: each state is looked up the moment it is known, so it never makes
+    // a round trip through the stack to be used one pass later.
+    // WIN 2: one 4-byte load per table instead of three field loads.
+    let mut ll_w = llv.entry_u32(ll_s);
+    let mut of_w = ofv.entry_u32(of_s);
+    let mut ml_w = mlv.entry_u32(ml_s);
     while rem != 0 {
         rem -= 1;
-        let _ = br.reload();
-        // WIN 2: one 4-byte load per table instead of three field loads.
-        let ll_w = llv.entry_u32(ll_s);
-        let of_w = ofv.entry_u32(of_s);
-        let ml_w = mlv.entry_u32(ml_s);
         let ll_code = crate::fse::fse_symbol(ll_w) as usize;
         // W5: `of_code` is only ever consumed as a u32 (read_bits, the shift and
         // the range test), so widen once from u8 instead of u8 -> usize -> u32.
@@ -1349,7 +1379,7 @@ fn decode_sequences_inner(
         if !seqcheck && (ll_code > 35 || ml_code > 52 || of_code > 31) {
             return Err(Error::Corruption);
         }
-        let offset_add = br.read_bits(of_code);
+        let mut offset_add = sb.read(of_code);
         // T4: the same build-time bound the `debug_assert` above states, used.
         // `seq_table` bounds the symbol in ALL FOUR modes -- predefined by its
         // norm length, compressed by `read_ncount`'s `charnum > max_symbol`
@@ -1371,8 +1401,35 @@ fn decode_sequences_inner(
         };
         let (ml_bits, ll_bits) = (pk_bits(ml_w2), pk_bits(ll_w2));
         let (ll_base, ml_base) = (pk_base(ll_w2), pk_base(ml_w2));
-        let ml_add = br.read_bits(u32::from(ml_bits));
-        let ll_add = br.read_bits(u32::from(ll_bits));
+        let mut ml_add = sb.read(u32::from(ml_bits));
+        let mut ll_add = sb.read(u32::from(ll_bits));
+        // ONE refill a sequence, not two. A refill leaves at least 56 bits; the
+        // three state updates take at most 9 + 9 + 8. Extra bits rarely eat
+        // into those, so ask instead of refilling a second time.
+        if sb.avail() < SEQ_STATE_BITS {
+            if sb.avail() < 0 {
+                // More extra bits than one word holds (a far offset beside two
+                // long lengths), or the end of the stream: read them again in
+                // two steps. Still short after that means it ran out.
+                sb.unread(of_code + u32::from(ml_bits) + u32::from(ll_bits));
+                offset_add = sb.read(of_code);
+                sb.refill();
+                ml_add = sb.read(u32::from(ml_bits));
+                ll_add = sb.read(u32::from(ll_bits));
+                if sb.avail() < 0 {
+                    return Err(Error::Corruption);
+                }
+            }
+            sb.refill();
+        }
+        // The states advance BEFORE the copies, as libzstd does: the three
+        // table words die here instead of living on the stack through them.
+        if rem != 0 {
+            ll_w = llv.entry_u32(fse_next(ll_w, &mut sb));
+            ml_w = mlv.entry_u32(fse_next(ml_w, &mut sb));
+            of_w = ofv.entry_u32(fse_next(of_w, &mut sb));
+            sb.refill();
+        }
         let litlen = ll_base + ll_add;
         let matchlen = ml_base + ml_add;
         // DECSEQ CUT 4: the old `if of_code == 0 { 1 } else { ... }` restated
@@ -1406,29 +1463,31 @@ fn decode_sequences_inner(
             for _ in 0..dup_k {
                 match dup {
                     1 => {
-                        black_box(llv.entry_u32(ll_s));
-                        black_box(ofv.entry_u32(of_s));
-                        black_box(mlv.entry_u32(ml_s));
+                        black_box(llv.entry_u32(fse::fse_baseline(ll_w)));
+                        black_box(ofv.entry_u32(fse::fse_baseline(of_w)));
+                        black_box(mlv.entry_u32(fse::fse_baseline(ml_w)));
                     }
                     2 => {
-                        let sv = br.dup_save();
-                        black_box(br.read_bits(of_code as u32));
-                        black_box(br.read_bits(u32::from(ml_bits)));
-                        black_box(br.read_bits(u32::from(ll_bits)));
-                        br.dup_restore(sv);
+                        let sv = sb;
+                        black_box(sb.read(of_code));
+                        black_box(sb.read(u32::from(ml_bits)));
+                        black_box(sb.read(u32::from(ll_bits)));
+                        sb = sv;
                     }
                     3 => {
-                        let sv = br.dup_save();
-                        black_box(FseTable::advance_w(ll_w, &mut br));
-                        black_box(FseTable::advance_w(ml_w, &mut br));
-                        black_box(FseTable::advance_w(of_w, &mut br));
-                        br.dup_restore(sv);
+                        let sv = sb;
+                        black_box(fse_next(ll_w, &mut sb));
+                        black_box(fse_next(ml_w, &mut sb));
+                        black_box(fse_next(of_w, &mut sb));
+                        sb = sv;
                     }
                     4 => {
-                        let sv = br.dup_save();
-                        let _ = black_box(br.reload());
-                        let _ = black_box(br.reload());
-                        br.dup_restore(sv);
+                        let sv = sb;
+                        sb.refill();
+                        black_box(sb.avail());
+                        sb.refill();
+                        black_box(sb.avail());
+                        sb = sv;
                     }
                     5 => {
                         let mut lit_pos = (lit_p as usize).wrapping_sub(lit_start as usize);
@@ -1467,9 +1526,13 @@ fn decode_sequences_inner(
         }
         let off = offset as usize;
         let mlen = matchlen as usize;
-        let b_ok = budget.wrapping_sub(need);
-        let dst = (op as usize).wrapping_sub(base as usize);
-        let lit_off = (lit_p as usize).wrapping_sub(lit_start as usize);
+        let next_op = (op as usize).wrapping_add(need);
+        let b_ok = op_end.wrapping_sub(next_op);
+        // Where the match is read from, relative to the buffer's start.
+        let from = (op as usize)
+            .wrapping_add(n)
+            .wrapping_sub(off)
+            .wrapping_sub(base as usize);
         // ---- THE JOINT-SEQUENCE MEGAFUSE ----------------------------------
         // SEVEN borrow-free differences, ONE sign test, for the [79.6%, 80.4%]
         // of sequences (`jointrate.rs`) where both copies take their 16-byte
@@ -1482,11 +1545,15 @@ fn decode_sequences_inner(
         //                                             that reject's term is
         //                                             DROPPED as redundant
         //   16 - mlen, off - 16                       match tier
-        //   dst - off, win_eff - off                  CUT 5's guard with the
+        //   from, win_eff - off                       CUT 5's guard with the
         //                                             `min`/cmov DECOMPOSED
         //                                             into two terms; `off>=16`
         //                                             subsumes the `off >= 1`
-        //                                             wrap-guard
+        //                                             wrap-guard. `from` is the
+        //                                             match source's distance
+        //                                             into the buffer, after
+        //                                             the literals: negative
+        //                                             means before its start
         // Every magnitude is < 2^32, so the OR's sign bit is exactly "some
         // condition failed". The slow arm below re-derives everything -- it is
         // the pre-fuse code, verbatim, and byte-identity holds because the
@@ -1494,18 +1561,17 @@ fn decode_sequences_inner(
         // replaces.
         let fused = b_ok
             | 16usize.wrapping_sub(n)
-            | lit_guard.wrapping_sub(lit_off)
+            | lit_last.wrapping_sub(lit_p as usize)
             | 16usize.wrapping_sub(mlen)
             | off.wrapping_sub(16)
-            | dst.wrapping_sub(off)
+            | from
             | win_eff.wrapping_sub(off);
         if fast_arms & ((fused as isize) >= 0) {
-            budget = b_ok;
             // SAFETY: `lit_rem >= 16` gives 16 readable literal bytes;
-            // `off >= 16` with `off <= dst` gives 16 readable, disjoint match
-            // bytes; the block invariant gives `need + 64` writable bytes past
-            // `dst`; only `n + mlen` are published. `dst - off` is reused from
-            // the predicate as the match source.
+            // `off >= 16` with `from >= 0` gives 16 readable match bytes,
+            // disjoint from the 16 written; the block invariant gives
+            // `need + 64` writable bytes past `op`; only `n + mlen` are
+            // published.
             #[allow(unsafe_code)]
             unsafe {
                 #[cfg(feature = "profile")]
@@ -1529,6 +1595,8 @@ fn decode_sequences_inner(
             // `decode_compressed_block`, and its check was already folded into the
             // `(b_ok | l_ok) < 0` test below. Seventh and last refutation in the
             // pad class.
+            let dst = (op as usize).wrapping_sub(base as usize);
+            let lit_off = (lit_p as usize).wrapping_sub(lit_start as usize);
             let lit_rem = lits_len - lit_off;
             let l_ok = lit_rem.wrapping_sub(n);
             if ((b_ok | l_ok) as isize) < 0 {
@@ -1538,7 +1606,6 @@ fn decode_sequences_inner(
                     bound.over
                 });
             }
-            budget = b_ok;
             // WIN 4: single branch, FORCED arithmetically like WIN 5 -- the setcc
             // form proved allocator-unstable (LLVM re-split it on a later build).
             // `n <= 16` and `lit_rem >= 16` are both borrow-free subtractions.
@@ -1651,13 +1718,6 @@ fn decode_sequences_inner(
                 }
             }
         }
-
-        if rem != 0 {
-            let _ = br.reload();
-            ll_s = FseTable::advance_w(ll_w, &mut br);
-            ml_s = FseTable::advance_w(ml_w, &mut br);
-            of_s = FseTable::advance_w(of_w, &mut br);
-        }
     }
     drop(g_loop);
     // WIN 1's exit publish: the cursors return to the Vec; WIN 6's literal
@@ -1667,10 +1727,16 @@ fn decode_sequences_inner(
     // loop discards `reload`'s result per sequence, so a stream that ran short
     // or long was accepted as long as `nseq` sequences came out of it. Once per
     // block, after the publish so `out` is consistent on the error path too.
-    if !br.finished_exactly() {
+    let ended = if ran_classic {
+        sb.finished_exactly()
+    } else {
+        br.finished_exactly()
+    };
+    if !ended {
         return Err(Error::Corruption);
     }
     lit_pos = (lit_p as usize).wrapping_sub(lit_start as usize);
+    budget = op_end.wrapping_sub(op as usize);
     // CUT 7's write-back: the loop is done, the history returns to the state.
     state.reps = reps;
     // COPYMATCH CUT 7: the trailing literals complete the block bound -- a

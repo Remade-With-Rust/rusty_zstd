@@ -23,6 +23,13 @@ Reported by [@rickeyski](https://github.com/rickeyski), from an ESP32.
 - The old reserve also reallocated the whole output when a frame's last block
   was short: xml, samba and mozilla decode 20-22% faster one-shot, at half the
   capacity.
+- Decode executes 21% fewer instructions and runs 25-64% faster on five
+  silesia files. Found by applying the gpu-* skills' questions (what does the
+  hardware do free; what is paid for twice) to the decoder. The first target
+  they gave was a loop that is 2% of decoding: executed counts moved the work
+  to the sequence loop, 60-90% of it. Checked against 0.5.2 on 1.36 million
+  mutated frames (same verdict, same bytes, one-shot and streaming) and the
+  reader under Miri.
 - Still open: the streaming decoder's footprint. It no longer panics, but needs
   up to 169 KiB for that same 64 KiB.
 - rusty_alloc 2.7.1, thoth 0.4.0.

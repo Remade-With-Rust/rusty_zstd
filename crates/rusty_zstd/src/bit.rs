@@ -319,6 +319,149 @@ impl<'a> BitRev<'a> {
     }
 }
 
+/// The reader of the sequence loop and the X1 Huffman loops: [`BitRev`]'s
+/// stream, held so a read is three instructions.
+///
+/// `BitRev` keeps its container left-justified, so every read shifts it, and
+/// `read_bits` also tests for a zero count, guards the shift against 64 and
+/// saturates a counter. Here the loaded word never moves; `avail` says how
+/// many of its low bits are unread. A read is subtract, shift, mask, which a
+/// BMI2 build emits as `sub` / `shrx` / `bzhi`, and it is right for a zero
+/// count without asking.
+///
+/// `avail` is signed: past the end of the stream it goes negative and stays
+/// negative, so [`SeqBits::finished_exactly`] cannot pass by accident.
+#[derive(Clone, Copy)]
+pub(crate) struct SeqBits<'a> {
+    word: u64,
+    avail: i32,
+    /// The 8-byte window `word` was loaded from.
+    ip: *const u8,
+    /// `src + 8`: at or above it, a refill (at most 7 bytes) stays in `src`.
+    lim: *const u8,
+    src: &'a [u8],
+}
+
+impl<'a> SeqBits<'a> {
+    /// Continue where `br` stands. Before the first `refill`, `br` must not
+    /// have been reloaded since `new`: its end mark then guarantees one
+    /// consumed bit, so `avail <= 63`, which is what lets `refill` be
+    /// branchless. (A reader that is never refilled may break this.)
+    #[inline(always)]
+    pub(crate) fn from_rev(br: &BitRev<'a>) -> Self {
+        let word = if br.src.len() >= 8 {
+            crate::simd::load_u64_le(br.src, br.ptr)
+        } else {
+            br.tail_word()
+        };
+        Self {
+            word,
+            avail: 64 - br.bits_consumed as i32,
+            ip: br.src.as_ptr().wrapping_add(br.ptr),
+            lim: br.src.as_ptr().wrapping_add(8),
+            src: br.src,
+        }
+    }
+
+    /// The next `n <= 31` bits. The caller keeps `avail` high enough; reading
+    /// past it returns garbage of at most `n` bits and drives `avail` negative.
+    #[inline(always)]
+    #[allow(unsafe_code)]
+    pub(crate) fn read(&mut self, n: u32) -> u32 {
+        debug_assert!(n <= 31);
+        // SAFETY: every count comes from a table that bounds it when it is
+        // built: `num_bits <= 9` in the FSE tables, 16 in `LL_PACK`/`ML_PACK`,
+        // and an offset code is at most 31 (`seq_table` rejects more, in all
+        // four modes). Saying so drops an AND from each of the six reads.
+        unsafe { core::hint::assert_unchecked(n <= 31) };
+        self.avail -= n as i32;
+        (self.word >> (self.avail as u32 & 63)) as u32 & ((1u32 << n) - 1)
+    }
+
+    /// Unread bits in the word; negative once the stream was overrun.
+    #[inline(always)]
+    pub(crate) fn avail(&self) -> i32 {
+        self.avail
+    }
+
+    /// Take back the last `n` bits read since the last refill.
+    #[inline(always)]
+    pub(crate) fn unread(&mut self, n: u32) {
+        self.avail += n as i32;
+    }
+
+    /// At least 56 unread bits, unless the stream has fewer left.
+    #[inline(always)]
+    #[allow(unsafe_code)]
+    pub(crate) fn refill(&mut self) {
+        if self.ip >= self.lim {
+            debug_assert!((0..=63).contains(&self.avail));
+            // Whole bytes consumed: 0..=7, because `avail` is 0..=63.
+            let bytes = (63 - self.avail) as u32 >> 3;
+            self.ip = self.ip.wrapping_sub(bytes as usize);
+            self.avail |= 56;
+            // SAFETY: `ip >= src + 8` before the subtraction and `bytes <= 7`,
+            // so `ip` is still inside `src`; it only ever moves down from a
+            // window that ended at or before `src`'s end, so 8 bytes are
+            // readable.
+            self.word = u64::from_le(unsafe { self.ip.cast::<u64>().read_unaligned() });
+        } else {
+            self.refill_near_start();
+        }
+    }
+
+    /// The stream's first bytes: move down as far as they go. Once per block.
+    #[cold]
+    #[inline(never)]
+    fn refill_near_start(&mut self) {
+        let at = (self.ip as usize).wrapping_sub(self.src.as_ptr() as usize);
+        if at == 0 {
+            return;
+        }
+        let bytes = (((63 - self.avail) >> 3) as usize).min(at);
+        self.ip = self.ip.wrapping_sub(bytes);
+        self.avail += 8 * bytes as i32;
+        self.word = crate::simd::load_u64_le(self.src, at - bytes);
+    }
+
+    /// A full-width window is loaded and the next refill stays inside `src`:
+    /// after a [`SeqBits::refill`] in this state, 56 bits can be used blind.
+    #[inline(always)]
+    pub(crate) fn roomy(&self) -> bool {
+        self.ip >= self.lim
+    }
+
+    /// The next `n` bits, not consumed. Needs `n <= avail`.
+    #[inline(always)]
+    pub(crate) fn peek(&self, n: u32) -> u64 {
+        debug_assert!(n as i32 <= self.avail);
+        self.word >> ((self.avail - n as i32) as u32 & 63)
+    }
+
+    #[inline(always)]
+    pub(crate) fn consume(&mut self, n: u32) {
+        self.avail -= n as i32;
+    }
+
+    /// Hand the stream back to a [`BitRev`], which can read to its very end.
+    #[inline(always)]
+    pub(crate) fn into_rev(self) -> BitRev<'a> {
+        let consumed = (64 - self.avail) as u32;
+        BitRev {
+            src: self.src,
+            ptr: (self.ip as usize).wrapping_sub(self.src.as_ptr() as usize),
+            bit_container: shl64(self.word, consumed),
+            bits_consumed: consumed,
+        }
+    }
+
+    /// [`BitRev::finished_exactly`]: every bit read, and none beyond.
+    #[inline(always)]
+    pub(crate) fn finished_exactly(&self) -> bool {
+        self.avail == 0 && self.ip == self.src.as_ptr()
+    }
+}
+
 fn shl64(v: u64, n: u32) -> u64 {
     if n >= 64 {
         0
@@ -584,6 +727,60 @@ mod tests {
                     assert!(br.finished_exactly(), "len {len} last {last:#x}: at end");
                     br.read_bits(1);
                     assert!(!br.finished_exactly(), "len {len} last {last:#x}: overread");
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod seq_bits_tests {
+    use super::*;
+    use alloc::vec::Vec;
+
+    /// `SeqBits` against `BitRev`, read for read, over streams of every short
+    /// length, to the exact end and past it. Small enough to run under Miri.
+    #[test]
+    fn seq_bits_matches_bit_rev() {
+        let mut x = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        for len in 1..48usize {
+            for _ in 0..8 {
+                let mut src: Vec<u8> = (0..len).map(|_| next() as u8).collect();
+                src[len - 1] |= 1 << (next() % 8);
+                let mut old = BitRev::new(&src).unwrap();
+                let mut new = SeqBits::from_rev(&old);
+                let mut left = 8 * len as i64 - 8 + i64::from(7 - src[len - 1].leading_zeros());
+                new.refill();
+                loop {
+                    let _ = old.reload();
+                    let n = (next() % 18) as u32;
+                    if i64::from(n) > left {
+                        // One step past the end must not look finished.
+                        let _ = new.read(n);
+                        assert!(!new.finished_exactly());
+                        new.refill();
+                        assert!(!new.finished_exactly());
+                        break;
+                    }
+                    assert_eq!(new.read(n), old.read_bits(n), "len {len}, {left} left");
+                    left -= i64::from(n);
+                    assert_eq!(new.finished_exactly(), left == 0);
+                    assert_eq!(old.finished_exactly(), left == 0);
+                    if left == 0 {
+                        break;
+                    }
+                    new.refill();
+                    assert!(i64::from(new.avail()) >= left.min(56));
+                    // Switching readers mid-stream loses nothing.
+                    let mut back = new.into_rev();
+                    let k = left.min(9) as u32;
+                    assert_eq!(back.read_bits(k), { new }.read(k));
                 }
             }
         }

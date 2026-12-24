@@ -19,6 +19,13 @@ clock inadmissible. All of it reads `target/release/deps/rusty_zstd-*.s` from
                      them across two builds.
 - `riploads.py`   -- which statics (knob arms) a loop reads, and how often.
 
+- `paidtwice.py`  -- per loop: stack reads of values that never change in it,
+                     of values that do, register copies, constants made again,
+                     and addresses loaded twice in a straight run. It says
+                     what a loop wastes, NOT whether the loop matters: count
+                     executed instructions first (2026-12-23: it pointed at a
+                     Huffman loop that was 2% of decoding).
+
 Verdict discipline: compare PATHS, not loop totals -- a loop total is the union of
 its arms. See CHANGELOG "matchfind" for the bricks these decided.
 
