@@ -52,6 +52,10 @@ rest is 21% fewer instructions executed (callgrind, eleven inputs, 15-25%):
   five symbols a refill instead of four (-3.5%; -10.7% on 1 KiB rows)
 - *(decode)* the two-symbol Huffman table is built by runs of slots that share
   a first symbol, not slot by slot (-1.1%; -4.8% on nci at L19)
+- *(decode)* the inline match copy takes 32 bytes, not 16: fewer sequences
+  leave the fast path on a mispredicted branch. On top of the figures above,
+  decode is 5-14% faster on xml, samba, mozilla and nci (2 MiB, L3) and level
+  on dickens
 - *(decode)* the same oversized reserve made a frame whose last block was short
   reallocate and copy its whole output, and return it in a buffer twice the
   size. One-shot decode of silesia's xml, samba and mozilla (first 8 MiB, L3)

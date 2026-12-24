@@ -1348,6 +1348,12 @@ fn decode_sequences_inner(
             }
         }};
     }
+    // REFUTED 2026-12-23, all correct and all measured on the clock:
+    //   * two loops, decoding 64 sequences ahead of their copies: -10%. One
+    //     loop overlaps the two; apart, each batch waits for the other.
+    //   * libzstd's 8-byte entries (base and bit counts in the table): more
+    //     work building tables than the loop saved, +3.9% Ir, -7.5%.
+    //   * the offset history without branches: +16% on nci, -12% on dickens.
     // From here the block is read through `SeqBits` (see its doc): the paths
     // above either consumed every sequence or none, so `br` is untouched.
     let ran_classic = rem != 0;
@@ -1544,7 +1550,16 @@ fn decode_sequences_inner(
         //                                             (n <= 16 <= lit_rem), so
         //                                             that reject's term is
         //                                             DROPPED as redundant
-        //   16 - mlen, off - 16                       match tier
+        //   32 - mlen, off - 16                       match tier: two 16-byte
+        //                                             copies, the second reading
+        //                                             what the first wrote when
+        //                                             `off < 32`. At 16 bytes
+        //                                             one sequence in five left
+        //                                             this path and mispredicted
+        //                                             (2026-12-23: +5% to +14%
+        //                                             decode on four of five
+        //                                             silesia files). REFUTED
+        //                                             beside it: literals to 32
         //   from, win_eff - off                       CUT 5's guard with the
         //                                             `min`/cmov DECOMPOSED
         //                                             into two terms; `off>=16`
@@ -1562,14 +1577,14 @@ fn decode_sequences_inner(
         let fused = b_ok
             | 16usize.wrapping_sub(n)
             | lit_last.wrapping_sub(lit_p as usize)
-            | 16usize.wrapping_sub(mlen)
+            | 32usize.wrapping_sub(mlen)
             | off.wrapping_sub(16)
             | from
             | win_eff.wrapping_sub(off);
         if fast_arms & ((fused as isize) >= 0) {
             // SAFETY: `lit_rem >= 16` gives 16 readable literal bytes;
-            // `off >= 16` with `from >= 0` gives 16 readable match bytes,
-            // disjoint from the 16 written; the block invariant gives
+            // `off >= 16` with `from >= 0` makes each 16-byte source end at or
+            // before where it is copied to; the block invariant gives
             // `need + 64` writable bytes past `op`; only `n + mlen` are
             // published.
             #[allow(unsafe_code)]
@@ -1584,6 +1599,7 @@ fn decode_sequences_inner(
                 lit_p = lit_p.add(n);
                 let d = op.add(n);
                 core::ptr::copy_nonoverlapping(d.sub(off), d, 16);
+                core::ptr::copy_nonoverlapping(d.sub(off).add(16), d.add(16), 16);
                 // ONE cursor advance for both copies (WIN 12 killed the
                 // `lit_rem` update that used to sit beside it).
                 op = op.add(need);
