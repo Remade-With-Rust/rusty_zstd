@@ -378,6 +378,21 @@ impl FseTable {
         })
     }
 
+    /// [`Self::rle`] into an earlier table's allocation, when there is one.
+    pub(crate) fn rle_into(symbol: u8, kind: Kind, donor: Option<Self>) -> Result<Self, Error> {
+        let Some(t) = donor else {
+            return Self::rle(symbol, kind);
+        };
+        let mut decode = t.decode;
+        decode.clear();
+        crate::grow::grow(&mut decode, 1)?;
+        decode.push(kind.entry(symbol, 0, 0));
+        Ok(Self {
+            decode,
+            accuracy_log: 0,
+        })
+    }
+
     #[inline(always)]
     pub(crate) fn from_norm(norm: &[i16], accuracy_log: u8, kind: Kind) -> Result<Self, Error> {
         let mut decode = Vec::new();

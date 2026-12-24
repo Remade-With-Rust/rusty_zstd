@@ -148,15 +148,66 @@ pub(crate) struct BlockState {
     pub of: Option<FseTable>,
     pub ml: Option<FseTable>,
     pub reps: [u32; 3],
+    /// Tables of an EARLIER frame, kept for their allocations only: a new
+    /// table is built into one of these instead of a fresh `Vec`. They are
+    /// never read as tables -- `Repeat_Mode` and treeless literals see only
+    /// the live fields above, which [`Self::reset`] empties at every frame
+    /// start -- so keeping them cannot accept a frame that a fresh state
+    /// would refuse.
+    spare: SpareTables,
 }
 
-/// One outlined copy of `FseTable`'s derived `Clone`. See `BlockState::from_dict`.
+/// See [`BlockState::spare`].
+#[derive(Default)]
+struct SpareTables {
+    huff: Option<HuffmanTable>,
+    ll: Option<FseTable>,
+    of: Option<FseTable>,
+    ml: Option<FseTable>,
+}
+
+/// Move a live table's allocation to its spare slot, if that is empty.
+fn park<T>(live: &mut Option<T>, spare: &mut Option<T>) {
+    if let Some(t) = live.take() {
+        if spare.is_none() {
+            *spare = Some(t);
+        }
+    }
+}
+
+/// The table a sequence-table build may write into: the live one (which
+/// `Repeat_Mode` also reads), else, for a mode that builds a table, a spare.
+fn fse_donor(live: Option<FseTable>, spare: &mut Option<FseTable>, mode: u8) -> Option<FseTable> {
+    if mode == 3 {
+        live
+    } else {
+        live.or_else(|| spare.take())
+    }
+}
+
+/// One outlined copy of `FseTable`'s derived `Clone`. See `BlockState::reset`.
 #[inline(never)]
 fn clone_dtable(t: &crate::fse::FseTable) -> Result<crate::fse::FseTable, Error> {
     Ok(crate::fse::FseTable {
         decode: try_to_vec(&t.decode)?,
         accuracy_log: t.accuracy_log,
     })
+}
+
+/// [`clone_dtable`] into an earlier table's allocation, when there is one.
+#[inline(never)]
+fn clone_dtable_into(
+    t: &crate::fse::FseTable,
+    donor: Option<crate::fse::FseTable>,
+) -> Result<crate::fse::FseTable, Error> {
+    let Some(mut d) = donor else {
+        return clone_dtable(t);
+    };
+    d.decode.clear();
+    grow(&mut d.decode, t.decode.len())?;
+    d.decode.extend_from_slice(&t.decode);
+    d.accuracy_log = t.accuracy_log;
+    Ok(d)
 }
 
 impl BlockState {
@@ -168,29 +219,34 @@ impl BlockState {
             of: None,
             ml: None,
             reps: [1, 4, 8],
+            spare: SpareTables::default(),
         }
     }
 
-    pub(crate) fn from_dict(dict: Option<&crate::dict::Dictionary>) -> Result<Self, Error> {
-        let Some(d) = dict else {
-            return Ok(Self::new());
+    /// Start a frame: no tables and the initial repeat offsets, or the
+    /// dictionary's tables and offsets, built over this state's allocations.
+    /// Everything that decodes frames calls this at each frame start rather
+    /// than making a new state, so the tables are not freed and allocated
+    /// again for every frame.
+    ///
+    /// C8: the dictionary's three FSE tables are copied through one
+    /// `#[inline(never)]` helper (`clone_dtable_into`), so the copy body is not
+    /// inlined three times.
+    pub(crate) fn reset(&mut self, dict: Option<&crate::dict::Dictionary>) -> Result<(), Error> {
+        park(&mut self.huff, &mut self.spare.huff);
+        park(&mut self.ll, &mut self.spare.ll);
+        park(&mut self.of, &mut self.spare.of);
+        park(&mut self.ml, &mut self.spare.ml);
+        self.reps = [1, 4, 8];
+        let Some(e) = dict.and_then(crate::dict::Dictionary::entropy) else {
+            return Ok(());
         };
-        let Some(e) = d.entropy() else {
-            return Ok(Self::new());
-        };
-        // C8: `FseTable`'s derived `Clone` has no symbol of its own -- it was
-        // inlined at each of these three sites, so the dictionary load carried
-        // three copies of a Vec-cloning body. Routing them through one
-        // `#[inline(never)]` helper leaves the derive inlined ONCE, inside the
-        // helper, and makes these three calls. Runs once per dictionary.
-        Ok(Self {
-            lit_buf: Vec::new(),
-            huff: Some(e.huff_d.try_clone()?),
-            ll: Some(clone_dtable(&e.ll_d)?),
-            of: Some(clone_dtable(&e.of_d)?),
-            ml: Some(clone_dtable(&e.ml_d)?),
-            reps: e.reps,
-        })
+        self.huff = Some(e.huff_d.try_clone_into(self.spare.huff.take())?);
+        self.ll = Some(clone_dtable_into(&e.ll_d, self.spare.ll.take())?);
+        self.of = Some(clone_dtable_into(&e.of_d, self.spare.of.take())?);
+        self.ml = Some(clone_dtable_into(&e.ml_d, self.spare.ml.take())?);
+        self.reps = e.reps;
+        Ok(())
     }
 }
 
@@ -460,7 +516,7 @@ pub(crate) fn decode_literals(
             // W36: donate the previous table's X1/X2 buffers (up to 4 KiB and
             // 8 KiB) to the new build instead of dropping them and allocating
             // fresh. It is replaced on the next line anyway.
-            let huff_recycle = state.huff.take();
+            let huff_recycle = state.huff.take().or_else(|| state.spare.huff.take());
             let (table, tree_size) = huffman::read_table(
                 huff_recycle,
                 section,
@@ -912,7 +968,7 @@ fn decode_seq_header(
         ll_mode,
         35,
         9,
-        state.ll.take(),
+        fse_donor(state.ll.take(), &mut state.spare.ll, ll_mode),
         &fse::PREDEF_LL,
     )?;
     pos += n;
@@ -921,7 +977,7 @@ fn decode_seq_header(
         of_mode,
         31,
         8,
-        state.of.take(),
+        fse_donor(state.of.take(), &mut state.spare.of, of_mode),
         &fse::PREDEF_OF,
     )?;
     pos += n;
@@ -930,7 +986,7 @@ fn decode_seq_header(
         ml_mode,
         52,
         9,
-        state.ml.take(),
+        fse_donor(state.ml.take(), &mut state.spare.ml, ml_mode),
         &fse::PREDEF_ML,
     )?;
     pos += n;
@@ -2097,7 +2153,7 @@ fn seq_table(
             if usize::from(sym) > max_sym {
                 return Err(Error::Corruption);
             }
-            Ok((FseTable::rle(sym, fse::Kind::of(max_sym))?, 1))
+            Ok((FseTable::rle_into(sym, fse::Kind::of(max_sym), prev)?, 1))
         }
         // W26: recycle the previous table's allocation for the new build.
         2 => fse::read_ncount_into(prev, src, max_sym, max_log),

@@ -306,6 +306,24 @@ impl HuffmanTable {
         })
     }
 
+    /// [`Self::try_clone`] into an earlier table's allocations, when there is one.
+    pub(crate) fn try_clone_into(&self, donor: Option<Self>) -> Result<Self, Error> {
+        let Some(mut d) = donor else {
+            return self.try_clone();
+        };
+        d.table.clear();
+        crate::grow::grow(&mut d.table, self.table.len())?;
+        d.table.extend_from_slice(&self.table);
+        d.table_x2.clear();
+        crate::grow::grow(&mut d.table_x2, self.table_x2.len())?;
+        d.table_x2.extend_from_slice(&self.table_x2);
+        d.max_bits = self.max_bits;
+        // As `try_clone`: a dictionary's table has no wide table. The donor's,
+        // built for an earlier frame's tree, would otherwise decode this one.
+        d.wide.clear();
+        Ok(d)
+    }
+
     // `#[inline(never)]`, not `always`. `decode_4x_inner` calls this at EIGHT
     // sites (four streams, on both the `fast_4x2` tail path and the fallback),
     // and that function has THREE twins -- so the body existed ~24 times. It

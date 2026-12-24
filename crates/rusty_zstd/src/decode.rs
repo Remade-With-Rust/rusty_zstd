@@ -273,6 +273,31 @@ fn decompress_into_history(
     out: &mut Vec<u8>,
     out_cap: usize,
 ) -> Result<(), Error> {
+    decompress_into_state(
+        src,
+        opts,
+        dict,
+        prefix,
+        out,
+        out_cap,
+        &mut BlockState::new(),
+    )
+}
+
+/// [`decompress_into_history`] over a caller's [`BlockState`], whose tables'
+/// allocations are reused frame after frame (`Decompressor::decompress_into`).
+/// Each frame starts from [`BlockState::reset`], so what the state held before
+/// cannot change a result.
+#[cfg(feature = "alloc")]
+pub(crate) fn decompress_into_state(
+    src: &[u8],
+    opts: DecompressOptions,
+    dict: Option<&Dictionary>,
+    prefix: &[u8],
+    out: &mut Vec<u8>,
+    out_cap: usize,
+    state: &mut BlockState,
+) -> Result<(), Error> {
     if src.is_empty() {
         return Err(Error::UnexpectedEof);
     }
@@ -297,7 +322,7 @@ fn decompress_into_history(
                 let _ = r.take(n)?;
             }
             FrameKind::Zstd(header) => {
-                decode_zstd_frame(&mut r, header, opts, dict, hist, out, out_cap)?;
+                decode_zstd_frame(&mut r, header, opts, dict, hist, out, out_cap, state)?;
                 saw_zstd = true;
             }
         }
@@ -436,6 +461,7 @@ pub fn frame_block_census(src: &[u8]) -> Result<BlockCensus, Error> {
 // total 607 against 570. **+37.**
 //
 // CHECK THE SITE COUNT EXCLUDES THE DEFINITION before outlining anything.
+#[allow(clippy::too_many_arguments)]
 fn decode_zstd_frame(
     r: &mut Reader<'_>,
     header: FrameHeader,
@@ -444,6 +470,7 @@ fn decode_zstd_frame(
     hist: &[u8],
     out: &mut Vec<u8>,
     out_cap: usize,
+    block_state: &mut BlockState,
 ) -> Result<(), Error> {
     let _dec = crate::prof::scope(crate::prof::Stage::DecodeTotal);
     if header.window_size > opts.window_max {
@@ -494,7 +521,7 @@ fn decode_zstd_frame(
     let mut sized_from_first_block = header.content_size.is_some();
 
     let start_len = out.len();
-    let mut block_state = BlockState::from_dict(dict)?;
+    block_state.reset(dict)?;
 
     // GATE 4 @ L19 -- hash each block as it lands, while it is still hot.
     //
@@ -640,7 +667,7 @@ fn decode_zstd_frame(
                         out,
                         header.window_size,
                         bound,
-                        &mut block_state,
+                        block_state,
                         hist,
                         start_len,
                         0,
