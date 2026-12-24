@@ -342,6 +342,22 @@ pub(crate) fn decode_compressed_block(
     // `decode_sequences` dispatches its own avx2 arm (23 BMI2 ops), and
     // `decode_4x_bmi2` keeps 36 in 702.
 
+    // The format document (0.4.6): "Once `Window_Size` bytes have been decoded
+    // from this frame, the dictionary is dropped: it is no longer accessible,
+    // and sequence commands must not reference it." It does not say where in a
+    // block that takes effect. libzstd 1.6.0 decides once, as a block starts: a
+    // block that starts short of `Window_Size` may reach the dictionary all
+    // the way through, and any later block may not. So does this decoder: on
+    // a point the document leaves open, it does not reject a frame libzstd
+    // decodes. Without the dictionary, `copy_match` rejects every offset past
+    // this frame's own bytes, or past `Window_Size`.
+    let produced = out.len().saturating_sub(frame_start) as u64 + frame_skipped as u64;
+    let dict = if produced >= window_size {
+        &[][..]
+    } else {
+        dict
+    };
+
     decode_compressed_block_inner(
         payload,
         out,

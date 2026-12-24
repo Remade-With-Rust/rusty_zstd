@@ -92,6 +92,13 @@ fn push_block(f: &mut Vec<u8>, last: bool, kind: u32, body: &[u8]) {
     f.extend_from_slice(body);
 }
 
+/// Bytes that differ from their neighbours.
+fn pattern(n: usize, seed: u32) -> Vec<u8> {
+    (0..n as u32)
+        .map(|i| (i.wrapping_mul(0x9E37_79B1).wrapping_add(seed) >> 24) as u8)
+        .collect()
+}
+
 /// A backward bitstream: the final-bit flag, then `fields` (value, bits) in
 /// the order they are read.
 fn backward(fields: &[(u32, u32)]) -> Vec<u8> {
@@ -404,4 +411,86 @@ fn rle_block_content_counts_against_block_maximum_size() {
             "RLE block {name}"
         );
     }
+}
+
+/// 0.4.6: "all offsets leading to previously decoded data must be less than
+/// or equal to `Window_Size`. In other words, an offset equal to
+/// `Window_Size` is valid." And of a dictionary: "As long as the amount of
+/// data decoded from this frame is less than `Window_Size`, sequence commands
+/// may specify offsets longer than the total length of decoded output so far
+/// to reference back to the dictionary, even parts of the dictionary with
+/// offsets larger than `Window_Size`. Once `Window_Size` bytes have been
+/// decoded from this frame, the dictionary is dropped".
+///
+/// The document does not say where in a block the dictionary goes. libzstd
+/// 1.6.0 decides as a block starts: a block that starts short of
+/// `Window_Size` may reach it all the way through. So does this crate.
+#[test]
+fn window_size_offsets_and_the_dictionary() {
+    const WINDOW: usize = 1024;
+    // `decoded` bytes in a Raw block, then a block of `lits` and one match.
+    let frame = |decoded: &[u8], lits: &[u8], ml: u32, offset: u32| {
+        let mut f = header(10);
+        push_block(&mut f, false, 0, decoded);
+        let seq = (lits.len() as u32, ml, offset + 3);
+        push_block(&mut f, true, 2, &one_sequence_block(lits, seq, None));
+        f
+    };
+    let full = pattern(WINDOW, 1);
+
+    // Offsets up to Window_Size into this frame's output, without a dictionary.
+    let at_window = [&full[..], &full[..4]].concat();
+    valid(
+        "offset = Window_Size",
+        &frame(&full, &[], 4, 1024),
+        None,
+        &at_window,
+    );
+    corrupt(
+        "offset = Window_Size + 1",
+        &frame(&full, &[], 4, 1025),
+        None,
+        Error::Corruption,
+    );
+
+    // A block that starts with 1023 bytes decoded: a match of the
+    // dictionary's last 3 bytes, at an offset past Window_Size, right away and
+    // after 1000 literals.
+    let dict = pattern(100, 2);
+    let short = &full[..WINDOW - 1];
+    let lits = pattern(1000, 3);
+    let reach = [short, &dict[97..]].concat();
+    valid(
+        "into the dictionary from 1023",
+        &frame(short, &[], 3, 1026),
+        Some(&dict),
+        &reach,
+    );
+    let reach = [short, &lits, &dict[97..]].concat();
+    valid(
+        "into the dictionary from 2023",
+        &frame(short, &lits, 3, 2026),
+        Some(&dict),
+        &reach,
+    );
+    // A block that starts with Window_Size decoded: the same 3 bytes are out of reach.
+    corrupt(
+        "into the dictionary from 1024",
+        &frame(&full, &[], 3, 1027),
+        Some(&dict),
+        Error::Corruption,
+    );
+    corrupt(
+        "into the dictionary from 2024",
+        &frame(&full, &lits, 3, 2027),
+        Some(&dict),
+        Error::Corruption,
+    );
+    // While this frame's own output stays in reach, up to Window_Size back.
+    valid(
+        "offset = Window_Size with a dictionary",
+        &frame(&full, &[], 4, 1024),
+        Some(&dict),
+        &at_window,
+    );
 }
