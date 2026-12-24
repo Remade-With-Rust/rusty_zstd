@@ -152,6 +152,7 @@ assert_eq!(decompress_using_dict(&packed, &dict)?, samples[0]);
 | Area | Surface |
 |---|---|
 | **One-shot** | `compress`, `decompress`, `decompress_into`, `compress_bound`, `content_size`, `find_frame_compressed_size` |
+| **Reused context** | `Decompressor::decompress_into` and `decompress_into_with_limit`: one-shot decoding that keeps its tables from call to call, for many small frames |
 | **Options** | `CompressOptions`, `AdvancedOptions`, `DecompressOptions`, `CompressionParameters`, `Strategy` |
 | **Streaming** | `Compressor`, `Decompressor`, `Flush`, `StreamStatus`, and the four recommended-buffer-size helpers |
 | **Dictionaries** | `Dictionary`, `compress_using_dict`, `decompress_using_dict`, `compress_using_prefix` (patch-from), `train` + `TrainOptions` / `TrainAlgo` |

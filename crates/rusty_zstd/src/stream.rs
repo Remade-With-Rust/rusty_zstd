@@ -654,6 +654,10 @@ impl Compressor {
 }
 
 /// Reusable decompressor. Multi-frame. Window-bounded history.
+///
+/// It decodes a stream ([`Self::stream`]) or whole inputs in one call
+/// ([`Self::decompress_into`]), and keeps its tables and buffers between
+/// frames and calls in both cases.
 pub struct Decompressor {
     opts: DecompressOptions,
     input: Vec<u8>,
@@ -674,6 +678,9 @@ pub struct Decompressor {
     prefix: Vec<u8>,
     frame_start: usize,
     frame_skipped: usize,
+    /// The one-shot calls' tables, apart from `block_state` so that they
+    /// never disturb a stream in progress.
+    oneshot: BlockState,
 }
 
 impl Decompressor {
@@ -700,6 +707,7 @@ impl Decompressor {
             prefix: Vec::new(),
             frame_start: 0,
             frame_skipped: 0,
+            oneshot: BlockState::new(),
         }
     }
 
@@ -707,6 +715,68 @@ impl Decompressor {
     pub fn set_dictionary(&mut self, dict: crate::dict::Dictionary) {
         self.prefix = dict.content().to_vec();
         self.dict = Some(dict);
+    }
+
+    /// Decode every frame in `src` and append the output to `dst`, as
+    /// [`crate::decompress_into_with`] does, with this decompressor's options
+    /// and its dictionary or prefix. Returns the number of bytes appended.
+    ///
+    /// The entropy tables and the literal buffer are kept from one call to
+    /// the next, so decoding many small frames does not allocate and free
+    /// them for every frame: libzstd's `ZSTD_decompressDCtx` on a reused
+    /// context. Each frame still starts from a clean state, so what an earlier
+    /// call decoded cannot change what this one accepts or returns. A stream in
+    /// progress ([`Self::stream`]) is not affected.
+    ///
+    /// ```
+    /// let frames = [
+    ///     rusty_zstd::compress(b"first message", 3).unwrap(),
+    ///     rusty_zstd::compress(b"second message", 3).unwrap(),
+    /// ];
+    /// let mut d = rusty_zstd::Decompressor::new();
+    /// let mut out = Vec::new();
+    /// for f in &frames {
+    ///     out.clear();
+    ///     d.decompress_into(&mut out, f).unwrap();
+    /// }
+    /// assert_eq!(out, b"second message");
+    /// ```
+    #[cfg(feature = "alloc")]
+    pub fn decompress_into(&mut self, dst: &mut Vec<u8>, src: &[u8]) -> Result<usize, Error> {
+        let start = dst.len();
+        crate::decode::decompress_into_state(
+            src,
+            self.opts,
+            self.dict.as_ref(),
+            &self.prefix,
+            dst,
+            usize::MAX,
+            &mut self.oneshot,
+        )?;
+        Ok(dst.len() - start)
+    }
+
+    /// [`Self::decompress_into`] with the [`crate::decompress_with_limit`]
+    /// output cap. `max_output` counts only the bytes this call appends. On
+    /// error `dst` may hold a partial frame past its old length.
+    #[cfg(feature = "alloc")]
+    pub fn decompress_into_with_limit(
+        &mut self,
+        dst: &mut Vec<u8>,
+        src: &[u8],
+        max_output: usize,
+    ) -> Result<usize, Error> {
+        let start = dst.len();
+        crate::decode::decompress_into_state(
+            src,
+            self.opts,
+            self.dict.as_ref(),
+            &self.prefix,
+            dst,
+            start.saturating_add(max_output),
+            &mut self.oneshot,
+        )?;
+        Ok(dst.len() - start)
     }
 
     /// Use `prefix` as match history (`--patch-from`).
@@ -973,9 +1043,11 @@ impl Decompressor {
                     // and reports its own failure (issue #43).
                     let _ = self.decoded.try_reserve(want);
                 }
-                let block_state = BlockState::from_dict(self.dict.as_ref())?;
+                // Over the previous frame's allocations. It fails only when a
+                // dictionary's tables cannot be copied, and then no frame has
+                // started.
+                self.block_state.reset(self.dict.as_ref())?;
                 self.header = Some(h);
-                self.block_state = block_state;
                 self.xxh = Xxh64::new();
                 self.frame_out = 0;
                 self.frame_start = self.decoded.len();
@@ -1079,7 +1151,7 @@ impl Decompressor {
     fn finish_frame(&mut self) {
         self.header = None;
         self.in_checksum = false;
-        self.block_state = BlockState::new();
+        // The next frame's start resets `block_state` before reading a block.
     }
 
     fn compact(&mut self) {
