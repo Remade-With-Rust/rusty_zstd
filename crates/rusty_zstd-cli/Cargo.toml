@@ -23,7 +23,7 @@ path = "src/lib.rs"
 [dependencies]
 rzstd-alloc = { path = "../rzstd-alloc" }
 rusty_zstd = { path = "../rusty_zstd" }
-thoth = { git = "https://github.com/Remade-With-Rust/thoth", tag = "v0.3.0", default-features = false }
+thoth = { git = "https://github.com/Remade-With-Rust/thoth", tag = "v0.4.0", default-features = false }
 
 [lints]
 workspace = true
