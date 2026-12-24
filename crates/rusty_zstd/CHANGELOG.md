@@ -64,6 +64,10 @@ two points of each other:
 | mozilla | +107% | 114% |
 | rows of 4 KiB / 1 KiB | +71% / +47% | 119% / 125% |
 
+Over a wider set, six 8 MiB heads at L1, L3, L9 and L19, it is 1.22 times as fast
+as C. C still wins on x-ray at L1 (we are at 81%), which is almost all
+Huffman-coded literals; the README has every cell.
+
 - *(decode)* on 64-bit x86 with BMI2, SSSE3 and `std`, the sequence loop's
   common cases are assembly (`seqasm.rs`). LLVM kept the bit reader and the
   table entries on the stack between sequences; here nothing leaves its

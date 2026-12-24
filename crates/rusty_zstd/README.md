@@ -166,6 +166,23 @@ release.
 
 ## Performance
 
+**0.5.3: decoding is 2.4× as fast as 0.5.2, and 1.2× as fast as C zstd 1.5.7**,
+on 64-bit x86 with BMI2, SSSE3 and `std`. Both decoders in one process on the
+same frames (six silesia files capped at 8 MiB), our speed relative to C's:
+
+| decode | dickens | samba | x-ray | mozilla | nci | xml |
+|---|---:|---:|---:|---:|---:|---:|
+| L1 | **1.13×** | **1.17×** | 0.81× | **1.09×** | **1.24×** | **1.28×** |
+| L3 | **1.34×** | **1.28×** | 1.00× | **1.13×** | **1.31×** | **1.34×** |
+| L9 | **1.35×** | **1.30×** | **1.29×** | **1.13×** | **1.22×** | **1.29×** |
+| L19 | **1.44×** | **1.30×** | **1.37×** | **1.20×** | **1.24×** | **1.29×** |
+
+x-ray at L1 is almost all Huffman-coded literals, where C's assembly is still
+faster. Other targets gain less, since the sequence loop is assembly only on
+x86-64. The method is in the
+[repository README](https://github.com/Remade-With-Rust/rusty_zstd#decode-in-the-codec);
+the tables that follow are from 0.4.0.
+
 **0.4.0: small frames decode 4–6× faster.** For data compressed one row per
 frame (SpaceDB-shaped JSON rows at level 3), decode time per row against 0.3.1
 and against libzstd 1.5.7 in-process:
@@ -178,8 +195,8 @@ and against libzstd 1.5.7 in-process:
 | 1 KiB | **2.91 µs** | 8.91 µs | 2.42 µs | 1.48 µs |
 | 4 KiB | **7.08 µs** | 12.41 µs | 4.50 µs | 3.48 µs |
 
-Up to 512 B, `rusty_zstd::decompress` beats libzstd's one-shot API; libzstd
-with a reused decompression context is still 1.2–2× faster. Pinned, global
+Up to 512 B, 0.4.0 beat libzstd's one-shot API; libzstd with a reused
+decompression context was 1.2–2× faster. Pinned, global
 minimum over 10 rotated rounds, rusty_alloc 2.2.6 as the global allocator,
 identical output on every arm. Method and the refuted alternatives:
 [`docs/plans/small-frame-decode.md`](https://github.com/Remade-With-Rust/rusty_zstd/blob/main/docs/plans/small-frame-decode.md).
@@ -206,8 +223,7 @@ output is byte-identical to 0.3.0's.
 at writing files on this host — the decode column is mostly that.** In the
 codec alone (in-process, no checksum, no I/O, against `zstd -b -T1` on six
 silesia files capped at 8 MiB) our encode runs at 0.89–1.30× of C's speed at
-L1, 0.75–0.94× at L3, 0.90–1.09× at L9 and 1.17–1.49× at L19 — but **our
-decode runs at 0.42–0.86× of C's on large inputs**, the next campaign. Judge
+L1, 0.75–0.94× at L3, 0.90–1.09× at L9 and 1.17–1.49× at L19. Judge
 end-user experience from the tables; judge codec work from
 [`docs/plans/m7-anatomy.md`](https://github.com/Remade-With-Rust/rusty_zstd/blob/main/docs/plans/m7-anatomy.md).
 

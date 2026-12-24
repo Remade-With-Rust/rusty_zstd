@@ -24,11 +24,12 @@ Reported by [@rickeyski](https://github.com/rickeyski), from an ESP32.
   was short: xml, samba and mozilla decode 20-22% faster one-shot, at half the
   capacity.
 - Decode is 2.4 times as fast as 0.5.2 on average: 129% of C zstd 1.5.7's
-  official Windows library, from 55% (`tools/cyclebench`). Six wins in Rust
-  found with the gpu-* skills' questions, then the sequence loop in assembly
-  (`seqasm.rs`), then a round on that loop: 93 instructions a sequence to 62,
-  and the chain from one offset entry to the next from 13 cycles to 11. What
-  paid was the chain, not the count.
+  official Windows library, from 55% (`tools/cyclebench`), and 122% over a wider
+  set that includes x-ray, where C's Huffman assembly still wins at L1. Six wins
+  in Rust found with the gpu-* skills' questions, then the sequence loop in
+  assembly (`seqasm.rs`), then a round on that loop: 93 instructions a sequence
+  to 62, and the chain from one offset entry to the next from 13 cycles to 11.
+  What paid was the chain, not the count.
 - The loop's tests found two bugs that 1.3 M mutated frames had not: a wrapped
   literal bound on blocks without literals, and offset code 31 read as a repeat
   code. Reviewers found a third, a match source that wraps below address 0

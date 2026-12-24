@@ -19,6 +19,16 @@ orders cancels it; a change is real when that repeats on another core.
 0.5.2 was at 55%, the best Rust loop at 82%, the first `seqasm.rs` at 93%. C is
 its official Windows DLL: gcc 14.2, its own Huffman assembly included.
 
+**The README's decode table (122%)** is the same program with wider input: 8 MiB
+heads of six files at L1, L3, L9 and L19, a 9 MiB output buffer, and the final
+code in all three slots, averaged. The PC was busy, so instead of one long run
+it is 14 runs of a few seconds on each of two cores, spread over 13 minutes,
+keeping each decoder's best: other programs only add cycles. A single longer run
+that evening had cells 21% apart between the cores; this way they are within 6%.
+
+x-ray at L1 (81%) is 99.8% Huffman literals, one sequence per 3,000 bytes. It
+times the four-stream Huffman loop against C's assembly and nothing else.
+
 Measured in the Rust loop and not kept, all with correct output:
 
 | idea | result |

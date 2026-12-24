@@ -77,6 +77,11 @@ reference**, ships the whole product surface rather than a decoder, and lands
 
 ### Performance — measured and honestly reported
 
+**0.5.3: decoding is 2.4× as fast as 0.5.2, and 1.2× as fast as C zstd 1.5.7**
+on 64-bit x86 with BMI2. Averages over silesia files; the table and the one
+file C still wins are [below](#decode-in-the-codec). The next two tables are
+from 0.4.0 and have not been measured again.
+
 **0.4.0: small frames decode 4–6× faster.** Databases that compress each row
 on its own — SpaceDB stores every row above 96 bytes as its own level-3 frame —
 were paying for tables the decoder built and never read. Decode time per row,
@@ -94,10 +99,11 @@ identical bytes:
 | 4 KiB | **7.08 µs** | 12.41 µs | 4.50 µs | 3.48 µs |
 | 16 KiB | **17.4 µs** | 20.8 µs | 10.6 µs | 9.5 µs |
 
-So for rows up to 512 B, `rusty_zstd::decompress` now beats libzstd's own
-one-shot API; libzstd with a long-lived, reused decompression context is still
-1.2–2× faster, and from 1 KiB up it leads either way. Large files are
-unchanged by this release (instructions −3.5%, wall clock within noise).
+So for rows up to 512 B, 0.4.0 beat libzstd's own one-shot API; libzstd with a
+long-lived, reused decompression context was 1.2–2× faster, and from 1 KiB up it
+led either way. 0.5.3 also passes the one-shot API at 1 KiB and 4 KiB (1.25× and
+1.19× its speed, on rows cut from `xml`); it has not been timed against a reused
+context.
 
 <sub>Measured for **0.4.0** on 2026-10-14. One program per arm, pinned to one
 core at high priority, global minimum over 10 rotated rounds; a null arm (0.4.0
@@ -142,7 +148,7 @@ particular is mostly that. The codec alone, both sides in-process with no
 checksum and no I/O (our `rzstd-bench` encode/decode loop against the official
 binary's own `zstd -b -T1`, six silesia files capped at 8 MiB, pinned, best of
 alternating runs, [`bench/codec-board.ps1`](bench/codec-board.ps1)), our speed
-relative to C's:
+relative to C's. The encoder, measured for 0.4.0:
 
 | encode | dickens | samba | x-ray | mozilla | nci | xml |
 |---|---:|---:|---:|---:|---:|---:|
@@ -151,18 +157,37 @@ relative to C's:
 | L9 | **1.02×** | 0.95× | 0.95× | 0.90× | **1.09×** | **1.03×** |
 | L19 | **1.49×** | **1.17×** | **1.29×** | **1.45×** | **1.46×** | **1.27×** |
 
+So in the codec, C's encoder leads at L1 (by 6–11%, except x-ray) and L3 (by
+6–25%); the two are level at L9; we lead at L19.
+
+#### Decode in the codec
+
+Measured for **0.5.3**, both decoders on the same frames, made by C's `zstd`:
+
 | decode | dickens | samba | x-ray | mozilla | nci | xml |
 |---|---:|---:|---:|---:|---:|---:|
-| L1 | 0.61× | 0.58× | 0.86× | 0.62× | 0.62× | 0.60× |
-| L3 | 0.47× | 0.55× | 0.54× | 0.67× | 0.62× | 0.59× |
-| L9 | 0.49× | 0.55× | 0.42× | 0.63× | 0.57× | 0.54× |
-| L19 | 0.56× | 0.65× | 0.52× | 0.84× | 0.77× | 0.63× |
+| L1 | **1.13×** | **1.17×** | 0.81× | **1.09×** | **1.24×** | **1.28×** |
+| L3 | **1.34×** | **1.28×** | 1.00× | **1.13×** | **1.31×** | **1.34×** |
+| L9 | **1.35×** | **1.30×** | **1.29×** | **1.13×** | **1.22×** | **1.29×** |
+| L19 | **1.44×** | **1.30×** | **1.37×** | **1.20×** | **1.24×** | **1.29×** |
 
-So in the codec, C's encoder leads at L1 (by 6–11%, except x-ray) and L3 (by
-6–25%); the two are level at L9; we lead at L19. **On large inputs C's decoder
-is 1.2–2.4× faster than ours** — the CLI's decode lead above is C's file
-writing, not its codec. That is the next campaign. **Judge end-user experience
-from the first two tables, codec work from these two.**
+The mean is 1.22×. For 0.4.0 the same cells read 0.42–0.86×, by an older method
+in which each side decoded its own encoder's frames. Most of the gain is in the
+sequence loop, which is assembly on x86-64 (`seqasm.rs`) and Rust on every other
+target, where the gain is smaller. **x-ray at L1 is 99.8% Huffman-coded
+literals, which that loop never sees, and C's assembly Huffman decoder is 1.24×
+faster than ours.** That is the next thing to work on.
+
+<sub>2026-12-23, i7-14650HX. Our decoder and libzstd 1.5.7's official Windows
+DLL (gcc 14.2, its Huffman assembly included) take turns in one process, both
+one-shot into the same buffer, on 8 MiB heads without checksums. CPU cycles of
+the thread, each side's best of 14 short runs on each of two cores; the PC was
+busy, the two cores agree within 6% on every cell and the odd and even runs
+within 4%. Method: [`tools/cyclebench`](tools/cyclebench/README.md).</sub>
+
+**Judge end-user experience from the first two tables, codec work from these
+two.** The CLI's decode lead was measured on 0.4.0 and was C's file writing, not
+its codec.
 
 **0.3.0 is where the encoder caught up.** Against 0.2.5 on the standing board
 (the six files above at L1/3/5/7/9/12, whole files, one core, best of five
@@ -505,8 +530,8 @@ scalar twins run and the output is identical.
       (see Performance above), partly on its write path
 - [ ] Mission §7's exit bars: compress within **1.25×** of C at L1/L3 (met in
       the codec except x-ray at L3, 1.33×) and decompress within **1.11×** in
-      the codec — **not met**: measured for 0.4.0, C's decoder is 1.2–2.4×
-      faster on large inputs
+      the codec (met by 0.5.3 on x86-64 with BMI2 except x-ray at L1, 1.24×; on
+      average it is 1.22× as fast as C)
 - [ ] Legacy frame decode (v0.1–v0.7), behind the `legacy` feature
 - [ ] The optional C ABI `cdylib`, so existing C callers can relink
 
