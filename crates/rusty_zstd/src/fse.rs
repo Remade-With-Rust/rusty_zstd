@@ -2102,7 +2102,8 @@ mod tests {
             x
         };
         let (mut good, mut bad) = (0, 0);
-        for round in 0..200_000 {
+        let rounds = if cfg!(miri) { 200 } else { 200_000 };
+        for round in 0..rounds {
             let len = match round % 4 {
                 0 => 1 + next() as usize % 8,
                 1 => 250 + next() as usize % 20,
@@ -2134,7 +2135,10 @@ mod tests {
                 }
             }
         }
-        assert!(good > 10_000 && bad > 10_000, "{good} good, {bad} bad");
+        assert!(
+            good > rounds / 20 && bad > rounds / 20,
+            "{good} good, {bad} bad"
+        );
     }
 
     /// The builder as RFC 8878 4.1.1 describes it: spread, then number.
@@ -2225,7 +2229,8 @@ mod tests {
             (x % n as u64) as usize
         };
         let (mut good, mut bad) = (0, 0);
-        for round in 0..6_000 {
+        let rounds = if cfg!(miri) { 60 } else { 6_000 };
+        for round in 0..rounds {
             let log = 5 + below(5) as u8;
             let kinds = [
                 (Kind::LitLen, 36),
@@ -2273,7 +2278,7 @@ mod tests {
                 good += 1;
             }
         }
-        assert!(good > 4_000 && bad > 100, "{good} {bad}");
+        assert!(good > rounds * 2 / 3 && bad > rounds / 60, "{good} {bad}");
     }
 
     #[test]

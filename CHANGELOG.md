@@ -23,13 +23,21 @@ Reported by [@rickeyski](https://github.com/rickeyski), from an ESP32.
 - The old reserve also reallocated the whole output when a frame's last block
   was short: xml, samba and mozilla decode 20-22% faster one-shot, at half the
   capacity.
-- Decode executes 21% fewer instructions and runs 25-64% faster on five
-  silesia files. Found by applying the gpu-* skills' questions (what does the
-  hardware do free; what is paid for twice) to the decoder. The first target
-  they gave was a loop that is 2% of decoding: executed counts moved the work
-  to the sequence loop, 60-90% of it. Checked against 0.5.2 on 1.36 million
-  mutated frames (same verdict, same bytes, one-shot and streaming) and the
-  reader under Miri.
+- Decode is 2.4 times as fast as 0.5.2 on average: 129% of C zstd 1.5.7's
+  official Windows library, from 55% (`tools/cyclebench`). Six wins in Rust
+  found with the gpu-* skills' questions, then the sequence loop in assembly
+  (`seqasm.rs`), then a round on that loop: 93 instructions a sequence to 62,
+  and the chain from one offset entry to the next from 13 cycles to 11. What
+  paid was the chain, not the count.
+- The loop's tests found two bugs that 1.3 M mutated frames had not: a wrapped
+  literal bound on blocks without literals, and offset code 31 read as a repeat
+  code. Reviewers found a third, a match source that wraps below address 0
+  (`tools/guardfuzz/low.rs`). `tools/guardfuzz` runs the decoder with every
+  buffer against an inaccessible page, since Miri cannot see into assembly.
+- Review also found bugs that 0.5.2 already had, on 32-bit targets: a wild read
+  from offsets just above 2^31 and an endless loop from a skippable frame of
+  nearly 4 GiB. Both reproduced as an i686 program; CI only type-checked 32-bit
+  targets and now runs the tests on one (`tests/format_corners.rs`).
 - Still open: the streaming decoder's footprint. It no longer panics, but needs
   up to 169 KiB for that same 64 KiB.
 - rusty_alloc 2.7.1, thoth 0.4.0.

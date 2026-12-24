@@ -13,8 +13,8 @@ Decoding on small heaps, and faster decoding. The first half starts from
 [#43](https://github.com/Remade-With-Rust/rusty_zstd/issues/43), reported by
 [@rickeyski](https://github.com/rickeyski) from an ESP32 with the failing
 sizes, the inputs and the missing documentation all named. Thank you.
-Compressed output, and decoded output for every frame that decoded before, are
-byte-identical to 0.5.2.
+Compressed output, and decoded output for every valid frame that decoded before,
+are byte-identical to 0.5.2.
 
 ### Fixed
 
@@ -32,35 +32,63 @@ byte-identical to 0.5.2.
   an 806-byte message with a 200 KB limit reserved 64 MiB. **Services that
   decode untrusted input with a limit should upgrade** (reported privately by
   @rickeyski)
+- *(decode)* **on 32-bit targets, a crafted frame could make the decoder read
+  outside its buffers.** Offsets just above 2^31 passed a combined range check
+  whose differences wrap in 32 bits: with default options when the output so far
+  is under 8 bytes and the frame is not the first or uses a dictionary, or
+  anywhere if `window_max` was raised above 2 GiB. 64-bit targets were never
+  affected
+- *(stream)* on 32-bit targets, 8 bytes of input (a skippable frame of nearly
+  4 GiB) made `Decompressor::stream` loop for ever
+- *(stream)* a declared window near 2^64, with `window_max` raised to allow it,
+  overflowed: a panic in builds with overflow checks
+- *(decode)* two valid forms that encoders do not write were refused: a table
+  whose symbols are all "less than one", and a sequence count of 0 in two bytes.
+  A block that ends its sequences with a count of 0 and then has more bytes was
+  accepted, and is now refused as libzstd refuses it
 
 ### Performance
 
-One-shot decode of the first 8 MiB of five silesia files (L3) is 25-64%
-faster than 0.5.2, streaming decode 16-40%, and 4 KiB rows about 19%; 256-byte
-rows are level (+2-3%). x86-64, one core, two runs on different cores. Part of
-the one-shot gain on xml, samba and mozilla is the reallocation below; the
-rest is 21% fewer instructions executed (callgrind, eleven inputs, 15-25%):
+Decoding is 2.4 times as fast as 0.5.2 on average, and 1.3 times as fast as C
+zstd 1.5.7, which 0.5.2 was at 55% of. CPU cycles on one x86-64 core (Raptor
+Lake), against C's official Windows library in the same process (gcc 14.2, its
+own assembly included), 2 MiB silesia heads without checksums, two cores within
+two points of each other:
 
-- *(decode)* the sequence loop reads bits without moving its 64-bit word: a
-  read is subtract, shift, mask, where it was a zero test, two guarded shifts
-  and a saturating add. One refill a sequence, not two (-11.9%)
-- *(decode)* the loop carries table entries instead of the states that index
-  them, and stops re-proving bit counts the tables bound (-3.7%)
-- *(decode)* the output and literal limits are fixed addresses, not running
-  counts (-2.0%)
+| input | faster than 0.5.2 | share of C's speed |
+|---|---:|---:|
+| dickens, L3 / L19 | +217% / +214% | 132% / 139% |
+| samba | +181% | 134% |
+| xml | +168% | 138% |
+| nci | +147% | 130% |
+| mozilla | +107% | 114% |
+| rows of 4 KiB / 1 KiB | +71% / +47% | 119% / 125% |
+
+- *(decode)* on 64-bit x86 with BMI2, SSSE3 and `std`, the sequence loop's
+  common cases are assembly (`seqasm.rs`). LLVM kept the bit reader and the
+  table entries on the stack between sequences; here nothing leaves its
+  register, and a common sequence takes 62 instructions. Anything unusual is
+  handed back to the Rust loop, which is still the whole decoder on every other
+  target. Checked against it and against 0.5.2 on millions of corrupted frames,
+  and with every buffer against an inaccessible page
+- *(decode)* sequence and Huffman-weight tables are built in one pass, straight
+  from their description: no array of counts, no spreading walk. About 40% off
+  table setup for small blocks
+- *(decode)* the output buffer for a frame of undeclared size is guessed an
+  eighth larger. The old guess was often a little short, and the last block then
+  moved the whole output; that move was a fifth of the time on some files. It
+  also lowers the heap such a frame needs, from 138 KiB to 110 KiB for the worst
+  64 KiB sample
+- *(decode)* the sequence loop reads bits without moving its 64-bit word, once
+  refilled per sequence, not twice; carries table entries, not states; and
+  keeps its limits as addresses, not running counts
+- *(decode)* matches of up to 32 bytes copy inline, not 16, so fewer sequences
+  mispredict their way off the fast path
 - *(decode)* the single-symbol four-stream Huffman loop uses the same reader,
-  five symbols a refill instead of four (-3.5%; -10.7% on 1 KiB rows)
-- *(decode)* the two-symbol Huffman table is built by runs of slots that share
-  a first symbol, not slot by slot (-1.1%; -4.8% on nci at L19)
-- *(decode)* the inline match copy takes 32 bytes, not 16: fewer sequences
-  leave the fast path on a mispredicted branch. On top of the figures above,
-  decode is 5-14% faster on xml, samba, mozilla and nci (2 MiB, L3) and level
-  on dickens
-- *(decode)* the same oversized reserve made a frame whose last block was short
-  reallocate and copy its whole output, and return it in a buffer twice the
-  size. One-shot decode of silesia's xml, samba and mozilla (first 8 MiB, L3)
-  is 20-22% faster and returns half the capacity; other inputs and streaming
-  are unchanged within noise
+  and the two-symbol table is built by runs, not slot by slot
+- *(decode)* the oversized reserve of #43 also made a frame whose last block was
+  short reallocate and copy its whole output, and return it in a buffer twice
+  the size
 
 ### Changed
 

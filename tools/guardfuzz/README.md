@@ -1,0 +1,19 @@
+# guardfuzz -- the decoder with every buffer against an inaccessible page
+
+`main.rs` (Windows) replaces the allocator: each allocation of a decode ends
+right before a page that may not be touched, or starts right after one, in
+turn. A read or write one byte outside crashes at once. Miri and the
+sanitizers cannot see into `seqasm.rs`; this can.
+
+Build it as a scratch crate with rusty_zstd as the dependency `new`, then
+`guard <seconds>`. `guard 1 selftest` reads one byte too far on purpose and
+must crash. 2026-12-23: 343,957 frames of the final 0.5.3 loop, half of them
+corrupted, dictionaries and streaming included, no stray access.
+
+`low.rs` puts the output at the lowest addresses Windows gives out and offers
+offsets larger than those addresses. The match source then wraps below zero,
+which an unsigned compare takes for a high address: the loop's first version
+read there and crashed. All 192 frames must be refused.
+
+On 32-bit targets offsets and sizes wrap in the Rust code as well:
+`tests/format_corners.rs`, which CI also runs as an i686 program.

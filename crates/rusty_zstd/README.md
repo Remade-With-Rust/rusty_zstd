@@ -60,10 +60,10 @@ live while it is copied. `zstd file` declares the size; `zstd < pipe` does not.
 | JSON, `zstd -3` | one-shot | streaming `Decompressor` |
 |---|---:|---:|
 | 16 KiB, size declared | 24 KiB | 28 KiB |
-| 16 KiB, not declared | 72 KiB | 140 KiB |
+| 16 KiB, not declared | 72 KiB with a 64 KiB limit, 136 KiB without | 140 KiB |
 | 64 KiB, size declared | 89 KiB | 105 KiB |
 | 64 KiB, not declared, 128 KiB window | 89 KiB with a 64 KiB limit | 169 KiB |
-| 64 KiB, not declared, 1-16 KiB window | 75-138 KiB | 151-165 KiB |
+| 64 KiB, not declared, 1-16 KiB window | 70-88 KiB with a 64 KiB limit, 75-110 KiB without | 151-166 KiB |
 
 These are the smallest heaps that worked for one sample of each, on a 64-bit
 host with a capped allocator. Other data needs more or less, and a real heap
