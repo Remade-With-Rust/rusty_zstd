@@ -619,6 +619,8 @@ fn parse_ncount(
     let mut pos = 4usize;
     let mut left = (1u32 << accuracy) + 1;
     let mut symbol = 0usize;
+    // Symbols with a non-zero probability, "less than 1" included.
+    let mut present = 0u32;
     // Every pass starts with `left > 1` and `symbol <= max_symbol`.
     loop {
         // Values below `spare` take one bit less than the others.
@@ -637,6 +639,7 @@ fn parse_ncount(
         let count = (if short { low } else { high }) as i32 - 1;
         put(symbol, count);
         symbol += 1;
+        present += u32::from(count != 0);
         // At most `left - 1`: `high - spare` is `left` at most, and `low` is
         // below `half`, so `left` stays 1 or more.
         left -= count.unsigned_abs();
@@ -661,7 +664,10 @@ fn parse_ncount(
             }
         }
     }
-    if left != 1 {
+    // RFC 8878 4.1.1 and the format document: "There must be two or more
+    // symbols with non-zero probabilities." A table of one symbol was
+    // accepted; that symbol is what `RLE_Mode` is for.
+    if left != 1 || present < 2 {
         return Err(Error::Corruption);
     }
     Ok((symbol, accuracy, pos.div_ceil(8).min(src.len())))
@@ -2105,7 +2111,9 @@ mod tests {
                 }
             }
         }
-        (remaining == 1).then(|| (norm, log, pos.div_ceil(8).min(src.len())))
+        // "There must be two or more symbols with non-zero probabilities."
+        let present = norm.iter().filter(|&&c| c != 0).count();
+        (remaining == 1 && present >= 2).then(|| (norm, log, pos.div_ceil(8).min(src.len())))
     }
 
     #[test]

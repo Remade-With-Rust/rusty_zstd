@@ -1,0 +1,351 @@
+//! Rules of zstd's living format document (facebook/zstd,
+//! `doc/zstd_compression_format.md`) that RFC 8878 does not state, or states
+//! otherwise. RFC 8878 is the document's version 0.3.7; each test names the
+//! version a rule comes from.
+//!
+//! The frames are built here from the document. Each one is decoded every way
+//! this crate offers. When a C oracle is on disk, every frame the document
+//! calls valid must decode there too, to the same bytes. Released libzstd
+//! (1.6.0 and before) still accepts some of the corrupt frames, as the
+//! document's companion `decompressor_permissive.md` lists, so those are not
+//! put to it.
+
+#![cfg(feature = "std")]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use rusty_zstd::{Decompressor, Dictionary, Error};
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("crates/rusty_zstd -> repo root")
+        .to_path_buf()
+}
+
+fn find_oracle() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("RUSTY_ZSTD_ORACLE") {
+        let pb = PathBuf::from(p);
+        if pb.is_file() {
+            return Some(pb);
+        }
+    }
+    let extracted = repo_root().join("third_party/zstd/extracted");
+    walk(&extracted).ok()?.into_iter().find(|p| {
+        p.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("zstd.exe") || n.eq_ignore_ascii_case("zstd"))
+    })
+}
+
+fn walk(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut out = Vec::new();
+    for e in fs::read_dir(dir)? {
+        let p = e?.path();
+        if p.is_dir() {
+            out.extend(walk(&p)?);
+        } else {
+            out.push(p);
+        }
+    }
+    Ok(out)
+}
+
+/// The oracle's output for `frame` (with `dict` as a raw-content
+/// dictionary), or `None` if it rejects it.
+fn c_decode(oracle: &Path, frame: &[u8], dict: Option<&[u8]>, tag: &str) -> Option<Vec<u8>> {
+    let base = std::env::temp_dir().join(format!("rzstd-fdoc-{tag}-{}", std::process::id()));
+    let (zst, dct) = (base.with_extension("zst"), base.with_extension("dict"));
+    fs::write(&zst, frame).unwrap();
+    let mut cmd = Command::new(oracle);
+    cmd.args(["-d", "-q", "-c"]);
+    if let Some(d) = dict {
+        fs::write(&dct, d).unwrap();
+        cmd.arg("-D").arg(&dct);
+    }
+    let out = cmd.arg(&zst).output().expect("spawn zstd");
+    let _ = fs::remove_file(&zst);
+    let _ = fs::remove_file(&dct);
+    out.status.success().then_some(out.stdout)
+}
+
+const MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
+
+fn block_header(last: bool, kind: u32, size: usize) -> [u8; 3] {
+    let h = ((size as u32) << 3) | (kind << 1) | u32::from(last);
+    [h as u8, (h >> 8) as u8, (h >> 16) as u8]
+}
+
+/// A frame header with no Frame_Content_Size and a Window_Size of
+/// `2^window_log`.
+fn header(window_log: u32) -> Vec<u8> {
+    let mut f = MAGIC.to_vec();
+    f.extend_from_slice(&[0x00, ((window_log - 10) << 3) as u8]);
+    f
+}
+
+fn push_block(f: &mut Vec<u8>, last: bool, kind: u32, body: &[u8]) {
+    f.extend_from_slice(&block_header(last, kind, body.len()));
+    f.extend_from_slice(body);
+}
+
+/// A backward bitstream: the final-bit flag, then `fields` (value, bits) in
+/// the order they are read.
+fn backward(fields: &[(u32, u32)]) -> Vec<u8> {
+    let (mut acc, mut n) = (1u128, 0);
+    for &(v, bits) in fields {
+        assert!(bits == 0 || v < 1 << bits);
+        acc = (acc << bits) | u128::from(v);
+        n += bits;
+    }
+    acc.to_le_bytes()[..(n as usize + 1).div_ceil(8)].to_vec()
+}
+
+/// An FSE table description of RFC 8878 4.1.1 for `dist`, which has no
+/// zero probabilities (this writer has no repeat flags).
+fn table_description(dist: &[i32], log: u32) -> Vec<u8> {
+    let (mut bits, mut n) = (u64::from(log - 5), 4u32);
+    let mut remaining = 1i32 << log;
+    for &p in dist {
+        assert!(p != 0 && remaining > 0);
+        // Values 0 to remaining + 1; the first `low` of them take one bit fewer.
+        let max = (remaining + 1) as u64;
+        let width = 64 - max.leading_zeros();
+        let low = (1u64 << width) - 1 - max;
+        let v = (p + 1) as u64;
+        let (code, used) = match v {
+            v if v < low => (v, width - 1),
+            v if v < 1 << (width - 1) => (v, width),
+            v => (v + low, width),
+        };
+        bits |= code << n;
+        n += used;
+        remaining -= p.max(1);
+    }
+    assert_eq!(remaining, 0, "the distribution must fill the table");
+    bits.to_le_bytes()[..n.div_ceil(8) as usize].to_vec()
+}
+
+/// The symbol of each state of a decoding table, spread as RFC 8878 4.1.1 says.
+fn fse_symbols(dist: &[i32], log: u32) -> Vec<usize> {
+    let size = 1usize << log;
+    let mut sym = vec![usize::MAX; size];
+    let mut high = size - 1;
+    for (s, &p) in dist.iter().enumerate() {
+        if p == -1 {
+            sym[high] = s;
+            high -= 1;
+        }
+    }
+    let step = (size >> 1) + (size >> 3) + 3;
+    let mut pos = 0usize;
+    for (s, &p) in dist.iter().enumerate() {
+        for _ in 0..p.max(0) {
+            sym[pos] = s;
+            pos = (pos + step) & (size - 1);
+            while pos > high {
+                pos = (pos + step) & (size - 1);
+            }
+        }
+    }
+    sym
+}
+
+// RFC 8878 3.1.1.3.2.2, the predefined distributions this file uses.
+const ML_DIST: [i32; 53] = [
+    1, 4, 3, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1, -1, -1,
+];
+const OF_DIST: [i32; 29] = [
+    1, 1, 1, 1, 1, 1, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1,
+];
+const LL_DIST: [i32; 36] = [
+    4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 1, 1, 1, 1, 1,
+    -1, -1, -1, -1,
+];
+
+/// The Literals_Length code of `ll`, its extra bits and how many (RFC 8878
+/// 3.1.1.3.2.1.1).
+fn ll_code(ll: u32) -> (usize, u32, u32) {
+    const BASE: [(u32, u32); 20] = [
+        (16, 1),
+        (18, 1),
+        (20, 1),
+        (22, 1),
+        (24, 2),
+        (28, 2),
+        (32, 3),
+        (40, 3),
+        (48, 4),
+        (64, 6),
+        (128, 7),
+        (256, 8),
+        (512, 9),
+        (1024, 10),
+        (2048, 11),
+        (4096, 12),
+        (8192, 13),
+        (16384, 14),
+        (32768, 15),
+        (65536, 16),
+    ];
+    if ll < 16 {
+        return (ll as usize, 0, 0);
+    }
+    let i = BASE.iter().rposition(|&(b, _)| b <= ll).unwrap();
+    let (base, bits) = BASE[i];
+    assert!(ll - base < 1 << bits);
+    (16 + i, ll - base, bits)
+}
+
+/// A compressed block of `lits` as Raw literals and ONE sequence
+/// `(literals_length, match_length, offset_value)`, with a match length small
+/// enough for a code without extra bits. `ll_table` is `None` for the
+/// predefined Literals_Length table, or an FSE table description and its
+/// distribution and accuracy log.
+fn one_sequence_block(
+    lits: &[u8],
+    seq: (u32, u32, u32),
+    ll_table: Option<(&[u8], &[i32], u32)>,
+) -> Vec<u8> {
+    let (ll, ml, ov) = seq;
+    assert!((3..35).contains(&ml) && ov >= 1);
+    let ((ll_code, ll_extra, ll_bits), ml_code) = (ll_code(ll), ml as usize - 3);
+    let of_code = 31 - ov.leading_zeros();
+    let state = |dist: &[i32], log: u32, code: usize| {
+        fse_symbols(dist, log)
+            .iter()
+            .position(|&s| s == code)
+            .expect("a state for the code") as u32
+    };
+    // Raw_Literals_Block, Size_Format 00 (5 bits of size) or 01 (12 bits).
+    let mut body = match lits.len() {
+        n if n < 32 => vec![(n << 3) as u8],
+        n if n < 4096 => (((n << 4) | 0b0100) as u16).to_le_bytes().to_vec(),
+        _ => unreachable!(),
+    };
+    body.extend_from_slice(lits);
+    body.push(1); // Number_of_Sequences
+    let (ll_log, ll_state) = match ll_table {
+        None => {
+            body.push(0x00); // all Predefined_Mode
+            (6, state(&LL_DIST, 6, ll_code))
+        }
+        Some((desc, dist, log)) => {
+            body.push(2 << 6); // Literals_Lengths_Mode FSE_Compressed_Mode
+            body.extend_from_slice(desc);
+            (log, state(dist, log, ll_code))
+        }
+    };
+    body.extend_from_slice(&backward(&[
+        (ll_state, ll_log),
+        (state(&OF_DIST, 5, of_code as usize), 5),
+        (state(&ML_DIST, 6, ml_code), 6),
+        (ov - (1 << of_code), of_code),
+        (ll_extra, ll_bits),
+    ]));
+    body
+}
+
+/// Every way to decode `frame`: one-shot, on a reused decoder, and streamed;
+/// with `dict` as a dictionary and as a prefix where given.
+fn decode_all(frame: &[u8], dict: Option<&[u8]>) -> Vec<(&'static str, Result<Vec<u8>, Error>)> {
+    let streamed = |mut d: Decompressor| {
+        let mut buf = vec![0u8; 1 << 16];
+        d.stream(frame, &mut buf, true).map(|s| {
+            assert!(s.done, "the stream did not finish the frame");
+            buf[..s.output_produced].to_vec()
+        })
+    };
+    let reused = |mut d: Decompressor| {
+        let mut into = Vec::new();
+        d.decompress_into(&mut into, frame).map(|_| into)
+    };
+    match dict {
+        None => vec![
+            ("decompress", rusty_zstd::decompress(frame)),
+            ("decompress_into", reused(Decompressor::new())),
+            ("stream", streamed(Decompressor::new())),
+        ],
+        Some(d) => {
+            let with_dict = || {
+                let mut x = Decompressor::new();
+                x.set_dictionary(Dictionary::raw(d.to_vec()));
+                x
+            };
+            let with_prefix = || {
+                let mut x = Decompressor::new();
+                x.set_prefix(d);
+                x
+            };
+            vec![
+                (
+                    "decompress_using_dict",
+                    rusty_zstd::decompress_using_dict(frame, &Dictionary::raw(d.to_vec())),
+                ),
+                (
+                    "decompress_using_prefix",
+                    rusty_zstd::decompress_using_prefix(frame, d),
+                ),
+                ("dictionary, decompress_into", reused(with_dict())),
+                ("dictionary, stream", streamed(with_dict())),
+                ("prefix, decompress_into", reused(with_prefix())),
+                ("prefix, stream", streamed(with_prefix())),
+            ]
+        }
+    }
+}
+
+/// `frame` decodes to `want` every way, and in the C oracle when there is one.
+fn valid(name: &str, frame: &[u8], dict: Option<&[u8]>, want: &[u8]) {
+    assert_eq!(
+        rusty_zstd::find_frame_compressed_size(frame),
+        Ok(frame.len()),
+        "{name}"
+    );
+    for (how, got) in decode_all(frame, dict) {
+        assert_eq!(got.as_deref(), Ok(want), "{name} ({how})");
+    }
+    if let Some(o) = find_oracle() {
+        let tag: String = name.chars().filter(char::is_ascii_alphanumeric).collect();
+        assert_eq!(
+            c_decode(&o, frame, dict, &tag).as_deref(),
+            Some(want),
+            "{name}: the C oracle"
+        );
+    }
+}
+
+/// `frame` is rejected every way, with `err`.
+fn corrupt(name: &str, frame: &[u8], dict: Option<&[u8]>, err: Error) {
+    for (how, got) in decode_all(frame, dict) {
+        assert_eq!(got.map(|v| v.len()), Err(err), "{name} ({how})");
+    }
+}
+
+/// RFC 8878 4.1.1 and the document alike: "There must be two or more symbols
+/// with non-zero probabilities." A table of one symbol is what `RLE_Mode` is
+/// for; libzstd 1.6.0 and before decode one anyway.
+#[test]
+fn fse_table_of_one_symbol_is_corrupt() {
+    // Accuracy_Log 5. One symbol: all 32 on Literals_Length code 0. Two: 31
+    // on code 0 and 1 on code 1.
+    let frame = |dist: &[i32]| {
+        let mut f = header(10);
+        push_block(&mut f, false, 0, b"abcd");
+        // No literals; a match of 4 at offset 4.
+        let desc = table_description(dist, 5);
+        push_block(
+            &mut f,
+            true,
+            2,
+            &one_sequence_block(&[], (0, 4, 4 + 3), Some((&desc, dist, 5))),
+        );
+        f
+    };
+    valid("two symbols", &frame(&[31, 1]), None, b"abcdabcd");
+    corrupt("one symbol", &frame(&[32]), None, Error::Corruption);
+}
