@@ -1,7 +1,7 @@
 //! Streaming compress / decompress (`ZSTD_compressStream2` / `ZSTD_decompressStream` jobs).
 
 use crate::block::{parse_block_header, BlockType};
-use crate::compressed::{decode_compressed_block, BlockState};
+use crate::compressed::{decode_compressed_block, BlockBound, BlockState};
 use crate::encode::{
     checksum_u32, encode_block_from_scratch, write_frame_header, CompressOptions, EntropyState,
     MatchTables,
@@ -732,6 +732,7 @@ impl Decompressor {
         crate::copies::add(crate::copies::C_DEC_IN_ACC, input.len());
         {
             let _s = crate::prof::scope(crate::prof::Stage::StreamInAcc);
+            crate::grow::grow(&mut self.input, input.len())?;
             self.input.extend_from_slice(input);
         }
         // SECTION 19 BRICK A -- decode no further than the caller can drink.
@@ -961,10 +962,14 @@ impl Decompressor {
                         .map(|cs| cs.saturating_add(u64::from(h.block_size_max())).min(keep))
                         .unwrap_or(keep)
                         .min(dec_reserve_cap()) as usize;
-                    self.decoded.reserve(want);
+                    // Only an optimisation, so a heap that cannot afford it is
+                    // not an error: each block below grows by what it needs
+                    // and reports its own failure (issue #43).
+                    let _ = self.decoded.try_reserve(want);
                 }
+                let block_state = BlockState::from_dict(self.dict.as_ref())?;
                 self.header = Some(h);
-                self.block_state = BlockState::from_dict(self.dict.as_ref());
+                self.block_state = block_state;
                 self.xxh = Xxh64::new();
                 self.frame_out = 0;
                 self.frame_start = self.decoded.len();
@@ -1007,6 +1012,7 @@ impl Decompressor {
                 if bh.size > block_max {
                     return Err(Error::BlockTooLarge);
                 }
+                crate::grow::grow(&mut self.decoded, b - a)?;
                 self.decoded.extend_from_slice(&self.input[a..b]);
             }
             BlockType::Rle => {
@@ -1019,17 +1025,26 @@ impl Decompressor {
                     .filter(|_| b > a)
                     .ok_or(Error::Corruption)?;
                 let n = bh.size as usize;
+                crate::grow::grow(&mut self.decoded, n)?;
                 self.decoded.resize(self.decoded.len() + n, b0);
             }
             BlockType::Compressed => {
                 if bh.size > block_max {
                     return Err(Error::BlockTooLarge);
                 }
+                let bound = match header.content_size {
+                    Some(n) => BlockBound::within(
+                        block_max,
+                        usize::try_from(n.saturating_sub(self.frame_out)).unwrap_or(usize::MAX),
+                        Error::ContentSizeMismatch,
+                    ),
+                    None => BlockBound::new(block_max),
+                };
                 decode_compressed_block(
                     &self.input[a..b],
                     &mut self.decoded,
                     header.window_size,
-                    block_max,
+                    bound,
                     &mut self.block_state,
                     &self.prefix,
                     self.frame_start,

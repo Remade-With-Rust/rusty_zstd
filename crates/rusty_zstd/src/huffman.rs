@@ -208,10 +208,19 @@ impl HuffmanTable {
     /// small for X2. This fills it in with exactly the two steps
     /// `table_from_weights(.., want_x2 = true)` runs, so a section decodes with
     /// the same tables it would have had when X2 was always built.
-    pub(crate) fn ensure_x2(&mut self) {
+    ///
+    /// Both buffers grow BEFORE either is taken: the decode loops index the
+    /// table unchecked, so an allocation failure must not leave it empty for a
+    /// caller that decodes again after the error.
+    pub(crate) fn ensure_x2(&mut self) -> Result<(), Error> {
         if !self.table_x2.is_empty() && self.table_x2.len() == self.table.len() {
-            return;
+            return Ok(());
         }
+        let want = self.table.len().max(1usize << FAST_TABLELOG);
+        let have = self.table.len();
+        crate::grow::grow(&mut self.table, want - have)?;
+        self.table_x2.clear();
+        crate::grow::grow(&mut self.table_x2, want)?;
         let (table, table_log) = upsample_dtable(core::mem::take(&mut self.table), self.max_bits);
         #[cfg(feature = "profile")]
         {
@@ -221,6 +230,16 @@ impl HuffmanTable {
         self.table_x2 = x2_from_x1_into(core::mem::take(&mut self.table_x2), &table, table_log);
         self.table = table;
         self.max_bits = table_log;
+        Ok(())
+    }
+
+    /// Fallible `Clone`, for the per-frame copy of a dictionary's table.
+    pub(crate) fn try_clone(&self) -> Result<Self, Error> {
+        Ok(Self {
+            table: crate::grow::try_to_vec(&self.table)?,
+            table_x2: crate::grow::try_to_vec(&self.table_x2)?,
+            max_bits: self.max_bits,
+        })
     }
 
     // `#[inline(never)]`, not `always`. `decode_4x_inner` calls this at EIGHT
@@ -1053,7 +1072,7 @@ fn table_from_weights(
     // `set_len` -- one allocation for the pair instead of two.
     let mut table: Vec<u16> = rec_x1;
     table.clear();
-    table.reserve(1usize << FAST_TABLELOG);
+    crate::grow::grow(&mut table, table_size.max(1usize << FAST_TABLELOG))?;
     // REFUTED (small-frame decode, 2026-10-14): dropping this zero-fill and
     // growing the table with `resize(pos + length, entry)` per symbol (each
     // slot written once). Callgrind, rusty_alloc 2.2.6: rows 96-384 B +0.7% to
@@ -1158,6 +1177,9 @@ fn table_from_weights(
     let table_x2 = if want_x2 {
         #[cfg(feature = "profile")]
         X2_STATS[0].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        let mut rec_x2 = rec_x2;
+        rec_x2.clear();
+        crate::grow::grow(&mut rec_x2, table.len())?;
         x2_from_x1_into(rec_x2, &table, table_log)
     } else {
         // Hand the (possibly pooled) buffer straight back rather than filling it.
@@ -3677,7 +3699,7 @@ mod tests {
                 Vec::new(),
                 &mut r,
                 &mut st,
-                crate::frame::BLOCKSIZE_MAX,
+                crate::compressed::BlockBound::new(crate::frame::BLOCKSIZE_MAX),
             )
             .expect("decode");
             assert_eq!(got, lits, "n={n}");
@@ -3802,11 +3824,11 @@ mod tests {
             let (mut lazy, t2) = read_table(None, payload, false).unwrap();
             assert_eq!(t1, t2);
             assert!(lazy.table_x2.is_empty(), "n={n}: X2 built when not wanted");
-            lazy.ensure_x2();
+            lazy.ensure_x2().unwrap();
             assert_eq!(lazy.max_bits, eager.max_bits, "n={n}");
             assert_eq!(lazy.table, eager.table, "n={n}");
             assert_eq!(lazy.table_x2, eager.table_x2, "n={n}");
-            lazy.ensure_x2(); // idempotent
+            lazy.ensure_x2().unwrap(); // idempotent
             assert_eq!(lazy.table_x2, eager.table_x2, "n={n}");
         }
         assert!(seen >= 3, "too few Huffman sections exercised ({seen})");

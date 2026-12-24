@@ -65,7 +65,7 @@ impl Dictionary {
                 return parse_trained(src);
             }
         }
-        Ok(Self::with_parts(0, src.to_vec(), None))
+        Ok(Self::with_parts(0, crate::grow::try_to_vec(src)?, None))
     }
 
     /// Raw-content dictionary (no entropy tables, Dictionary_ID 0).
@@ -134,7 +134,7 @@ fn parse_trained(src: &[u8]) -> Result<Dictionary, Error> {
     let r1 = u32::from_le_bytes([rb[4], rb[5], rb[6], rb[7]]);
     let r2 = u32::from_le_bytes([rb[8], rb[9], rb[10], rb[11]]);
     pos += 12;
-    let content = src[pos..].to_vec();
+    let content = crate::grow::try_to_vec(&src[pos..])?;
     let clen = content.len() as u32;
     if r0 == 0 || r1 == 0 || r2 == 0 || r0 > clen || r1 > clen || r2 > clen {
         return Err(Error::Corruption);

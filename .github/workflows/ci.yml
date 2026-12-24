@@ -69,6 +69,11 @@ jobs:
       # arm-keying gate runs there.
       - name: Digest arm keys
         run: cargo test -p rusty_zstd --release --features bench-arms --test digest_arms
+      # Issue #43: every allocation the decoder makes is refused in turn and
+      # must come back as an error. The `Test` step runs this with `std`; this
+      # is the `no_std + alloc` code an embedded target gets.
+      - name: Refused allocations are errors without std
+        run: cargo test -p rusty_zstd --release --no-default-features --features alloc --test alloc_failure
       - name: Doc tests (the README's examples)
         run: cargo test -p rusty_zstd --doc
       - name: CLI version + aliases

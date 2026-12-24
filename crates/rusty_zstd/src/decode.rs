@@ -1,7 +1,7 @@
 //! One-shot decompress: skippable, raw, RLE, and compressed frames.
 
 use crate::block::{parse_block_header, BlockType};
-use crate::compressed::{decode_compressed_block, BlockState, COPY_PAD};
+use crate::compressed::{decode_compressed_block, BlockBound, BlockState, COPY_PAD};
 #[cfg(feature = "alloc")]
 use crate::dict::Dictionary;
 use crate::error::Error;
@@ -205,8 +205,12 @@ pub fn decompress_into_with(
 /// A service decoding untrusted input should bound it here rather than after
 /// the fact. Returns [`Error::ContentSizeTooLarge`] when the output would exceed
 /// the cap: up front if a frame header DECLARES more than the cap allows,
-/// otherwise at the first block that crosses it -- so at most one block
-/// (<= 128 KiB) past the cap is ever written before the call fails.
+/// otherwise at the block that would cross it. Nothing past the cap is
+/// written, and no output is reserved for it either.
+///
+/// An allocation failure is an error too, not a panic: also
+/// [`Error::ContentSizeTooLarge`]. See the README's `no_std` section for how
+/// much heap a frame needs.
 ///
 /// ```
 /// let frame = rusty_zstd::compress(&[0u8; 100_000], 3).unwrap();
@@ -364,6 +368,7 @@ pub fn inspect_frames(src: &[u8]) -> Result<Vec<ListedFrame>, Error> {
         // (D17 -44, D21 -31, D22), and negative where the bound is already
         // near-provable or the site is cold (D19 +3, D23 +16).
         let kind = crate::get_frame_header(&src[off..off + n])?;
+        crate::grow::grow(&mut out, 1)?;
         out.push(ListedFrame {
             kind,
             compressed_size: n,
@@ -476,8 +481,7 @@ fn decode_zstd_frame(
         // `block_max` IS the content size, so an exact reserve came up 64 bytes
         // short and every such frame paid a realloc -- an allocation and a
         // copy of the output -- on its first compressed block.
-        out.try_reserve(extra.min(provable).saturating_add(COPY_PAD))
-            .map_err(|_| Error::ContentSizeTooLarge)?;
+        crate::grow::grow(out, extra.min(provable).saturating_add(COPY_PAD))?;
     }
     // A frame with NO declared content size got no reserve at all, so `out`
     // grew to the whole decompressed stream by doubling -- ~1x the output in
@@ -490,7 +494,7 @@ fn decode_zstd_frame(
     let mut sized_from_first_block = header.content_size.is_some();
 
     let start_len = out.len();
-    let mut block_state = BlockState::from_dict(dict);
+    let mut block_state = BlockState::from_dict(dict)?;
 
     // GATE 4 @ L19 -- hash each block as it lands, while it is still hot.
     //
@@ -562,7 +566,10 @@ fn decode_zstd_frame(
                     let want = ratio
                         .saturating_mul(r.remaining().saturating_add(1))
                         .saturating_div(bh.payload_len().max(1) as usize);
-                    let cap = want.min(64 << 20);
+                    // Never past what the caller will accept: a guess from one
+                    // RLE block took a 200 KB cap to 64 MiB (rickeyski).
+                    let room = out_cap.saturating_sub(out.len());
+                    let cap = want.min(64 << 20).min(room.saturating_add(COPY_PAD));
                     if cap > out.capacity().saturating_sub(out.len()) {
                         crate::copies::add(crate::copies::C_DEC_RESERVE, cap);
                         let _ = out.try_reserve(cap);
@@ -578,6 +585,7 @@ fn decode_zstd_frame(
                         return Err(Error::ContentSizeTooLarge);
                     }
                     let payload = r.take(bh.size as usize)?;
+                    crate::grow::grow(out, payload.len())?;
                     out.extend_from_slice(payload);
                 }
                 BlockType::Rle => {
@@ -589,6 +597,7 @@ fn decode_zstd_frame(
                     }
                     let b = r.u8()?;
                     let n = bh.size as usize;
+                    crate::grow::grow(out, n)?;
                     out.resize(out.len() + n, b);
                 }
                 BlockType::Compressed => {
@@ -596,21 +605,34 @@ fn decode_zstd_frame(
                         return Err(Error::BlockTooLarge);
                     }
                     let payload = r.take(bh.size as usize)?;
+                    // What this block may still add: the rest of the declared
+                    // size when there is one (checked against the cap above),
+                    // else the rest of the caller's cap.
+                    let bound = match header.content_size {
+                        Some(n) => BlockBound::within(
+                            block_max,
+                            usize::try_from(n)
+                                .unwrap_or(usize::MAX)
+                                .saturating_sub(out.len() - start_len),
+                            Error::ContentSizeMismatch,
+                        ),
+                        None => BlockBound::within(
+                            block_max,
+                            out_cap.saturating_sub(out.len()),
+                            Error::ContentSizeTooLarge,
+                        ),
+                    };
                     decode_compressed_block(
                         payload,
                         out,
                         header.window_size,
-                        block_max,
+                        bound,
                         &mut block_state,
                         hist,
                         start_len,
                         0,
                     )?;
-                    // The block's size is only known once decoded; it is at
-                    // most `block_max`, which bounds the overshoot.
-                    if out.len() > out_cap {
-                        return Err(Error::ContentSizeTooLarge);
-                    }
+                    debug_assert!(out.len() <= out_cap);
                 }
             }
             if let Some(h) = running.as_mut() {

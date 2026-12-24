@@ -8,6 +8,7 @@
 use crate::bit::BitRev;
 use crate::error::Error;
 use crate::fse::{self, FseTable};
+use crate::grow::{grow, try_to_vec};
 use crate::huffman::{self, HuffmanTable};
 use crate::reader::Reader;
 
@@ -151,8 +152,11 @@ pub(crate) struct BlockState {
 
 /// One outlined copy of `FseTable`'s derived `Clone`. See `BlockState::from_dict`.
 #[inline(never)]
-fn clone_dtable(t: &crate::fse::FseTable) -> crate::fse::FseTable {
-    t.clone()
+fn clone_dtable(t: &crate::fse::FseTable) -> Result<crate::fse::FseTable, Error> {
+    Ok(crate::fse::FseTable {
+        decode: try_to_vec(&t.decode)?,
+        accuracy_log: t.accuracy_log,
+    })
 }
 
 impl BlockState {
@@ -167,40 +171,73 @@ impl BlockState {
         }
     }
 
-    pub(crate) fn from_dict(dict: Option<&crate::dict::Dictionary>) -> Self {
+    pub(crate) fn from_dict(dict: Option<&crate::dict::Dictionary>) -> Result<Self, Error> {
         let Some(d) = dict else {
-            return Self::new();
+            return Ok(Self::new());
         };
         let Some(e) = d.entropy() else {
-            return Self::new();
+            return Ok(Self::new());
         };
         // C8: `FseTable`'s derived `Clone` has no symbol of its own -- it was
         // inlined at each of these three sites, so the dictionary load carried
         // three copies of a Vec-cloning body. Routing them through one
         // `#[inline(never)]` helper leaves the derive inlined ONCE, inside the
         // helper, and makes these three calls. Runs once per dictionary.
-        Self {
+        Ok(Self {
             lit_buf: Vec::new(),
-            huff: Some(e.huff_d.clone()),
-            ll: Some(clone_dtable(&e.ll_d)),
-            of: Some(clone_dtable(&e.of_d)),
-            ml: Some(clone_dtable(&e.ml_d)),
+            huff: Some(e.huff_d.try_clone()?),
+            ll: Some(clone_dtable(&e.ll_d)?),
+            of: Some(clone_dtable(&e.of_d)?),
+            ml: Some(clone_dtable(&e.ml_d)?),
             reps: e.reps,
-        }
+        })
     }
 }
 
 /// Slack the sequence decoder keeps past a block's last possible output byte:
 /// its fixed-width literal/match copies may write (never read back) up to 64
-/// bytes beyond `len`. It reserves `block_max + COPY_PAD` per block (COPYMATCH
+/// bytes beyond `len`. It reserves `bound.max + COPY_PAD` per block (COPYMATCH
 /// CUT 1); a caller that knows the frame's size reserves the pad up front too.
 pub(crate) const COPY_PAD: usize = 64;
+
+/// How much one compressed block may regenerate, and what overrunning means.
+///
+/// The format's own bound is Block_Maximum_Size, up to 128 KiB. The frame's
+/// declared size or the caller's output cap can leave less room than that, and
+/// reserving the format's bound anyway asked a 128 KiB heap for 131,136 bytes
+/// to finish a 64 KiB output (issue #43). Both the reserve and the sequence
+/// loop's running budget use `max`, so the capacity invariant the unchecked
+/// copies rely on is the same one as before, just tighter.
+#[derive(Clone, Copy)]
+pub(crate) struct BlockBound {
+    max: u32,
+    over: Error,
+}
+
+impl BlockBound {
+    /// The format's bound alone.
+    pub(crate) fn new(block_max: u32) -> Self {
+        Self {
+            max: block_max,
+            over: Error::Corruption,
+        }
+    }
+
+    /// The format's bound, or `room` bytes when that is less; a block that
+    /// needs more than `room` is reported as `over`.
+    pub(crate) fn within(block_max: u32, room: usize, over: Error) -> Self {
+        match u32::try_from(room) {
+            Ok(room) if room < block_max => Self { max: room, over },
+            _ => Self::new(block_max),
+        }
+    }
+}
 
 pub(crate) fn decode_compressed_block(
     payload: &[u8],
     out: &mut Vec<u8>,
     window_size: u64,
-    block_max: u32,
+    bound: BlockBound,
     state: &mut BlockState,
     dict: &[u8],
     frame_start: usize,
@@ -230,7 +267,7 @@ pub(crate) fn decode_compressed_block(
         payload,
         out,
         window_size,
-        block_max,
+        bound,
         state,
         dict,
         frame_start,
@@ -243,7 +280,7 @@ fn decode_compressed_block_inner(
     payload: &[u8],
     out: &mut Vec<u8>,
     window_size: u64,
-    block_max: u32,
+    bound: BlockBound,
     state: &mut BlockState,
     dict: &[u8],
     frame_start: usize,
@@ -254,7 +291,7 @@ fn decode_compressed_block_inner(
     let literals = {
         let _l = crate::prof::scope(crate::prof::Stage::DecodeLiterals);
         let recycle = core::mem::take(&mut state.lit_buf);
-        decode_literals(recycle, &mut r, state, block_max)?
+        decode_literals(recycle, &mut r, state, bound)?
     };
     // Bit accountant, decode side. Running this over C's OWN frame gives C's
     // literals/sequences split in the same units as the encoder's counters,
@@ -268,7 +305,7 @@ fn decode_compressed_block_inner(
         &literals,
         out,
         window_size,
-        block_max,
+        bound,
         state,
         dict,
         frame_start,
@@ -369,7 +406,7 @@ pub(crate) fn decode_literals(
     recycle: Vec<u8>,
     r: &mut Reader<'_>,
     state: &mut BlockState,
-    block_max: u32,
+    bound: BlockBound,
 ) -> Result<Vec<u8>, Error> {
     // THE HEADER PARSE IS ONE NON-ISA CALL. `decode_literals` stays
     // `#[inline(always)]` into the three `decode_compressed_block` twins BY
@@ -384,8 +421,8 @@ pub(crate) fn decode_literals(
     // RLE literal header alone could regenerate 1 MiB from five bytes,
     // whatever the window. libzstd rejects this here (`litSize >
     // blockSizeMax`), before the buffer is sized; so do we.
-    if regen > block_max {
-        return Err(Error::Corruption);
+    if regen > bound.max {
+        return Err(bound.over);
     }
     match lit_type {
         // W37 -- the RAW and RLE literal arms recycle too.
@@ -398,6 +435,7 @@ pub(crate) fn decode_literals(
             let src = r.take(regen as usize)?;
             let mut out = recycle;
             out.clear();
+            grow(&mut out, src.len())?;
             out.extend_from_slice(src);
             Ok(out)
         }
@@ -405,6 +443,7 @@ pub(crate) fn decode_literals(
             let b = r.u8()?;
             let mut out = recycle;
             out.clear();
+            grow(&mut out, regen as usize)?;
             out.resize(regen as usize, b);
             Ok(out)
         }
@@ -438,7 +477,7 @@ pub(crate) fn decode_literals(
             // The reused table may have been built X1-only for a smaller
             // section; give this one X2 if building it pays here.
             if huffman::want_x2(regen as usize, csize as usize) {
-                table.ensure_x2();
+                table.ensure_x2()?;
             }
             let table = &*table;
             let section = r.take(csize as usize)?;
@@ -468,6 +507,7 @@ fn decode_huff_streams(
     // suffices, which it does after the first block.
     let mut out = recycle;
     out.clear();
+    grow(&mut out, regen as usize)?;
     out.resize(regen as usize, 0);
     if n_streams == 1 {
         table.decode_stream(src, &mut out)?;
@@ -621,7 +661,7 @@ pub(crate) fn decode_sequences(
     literals: &[u8],
     out: &mut Vec<u8>,
     window_size: u64,
-    block_max: u32,
+    bound: BlockBound,
     state: &mut BlockState,
     dict: &[u8],
     frame_start: usize,
@@ -640,7 +680,7 @@ pub(crate) fn decode_sequences(
                 literals,
                 out,
                 window_size,
-                block_max,
+                bound,
                 state,
                 dict,
                 frame_start,
@@ -654,7 +694,7 @@ pub(crate) fn decode_sequences(
         literals,
         out,
         window_size,
-        block_max,
+        bound,
         state,
         dict,
         frame_start,
@@ -687,7 +727,7 @@ unsafe fn decode_sequences_avx2(
     literals: &[u8],
     out: &mut Vec<u8>,
     window_size: u64,
-    block_max: u32,
+    bound: BlockBound,
     state: &mut BlockState,
     dict: &[u8],
     frame_start: usize,
@@ -698,7 +738,7 @@ unsafe fn decode_sequences_avx2(
         literals,
         out,
         window_size,
-        block_max,
+        bound,
         state,
         dict,
         frame_start,
@@ -784,6 +824,7 @@ fn decode_seq_header(
         // Literals-only block: this is tail work, not header work.
         drop(g_hdr);
         let _g = crate::prof::scope(crate::prof::Stage::DecSeqTail);
+        grow(out, literals.len())?;
         out.extend_from_slice(literals);
         return Ok(None);
     } else if byte0 < 128 {
@@ -879,7 +920,7 @@ fn decode_sequences_inner(
     literals: &[u8],
     out: &mut Vec<u8>,
     window_size: u64,
-    block_max: u32,
+    bound: BlockBound,
     state: &mut BlockState,
     dict: &[u8],
     frame_start: usize,
@@ -922,7 +963,7 @@ fn decode_sequences_inner(
         frame_start,
         frame_skipped,
         window_size,
-        block_max,
+        block_max: bound.max,
         wide: matchcopy_on(),
     };
     // BRICK 64b: hoist the arm read OUT of the loop, WITHOUT making the function
@@ -948,7 +989,8 @@ fn decode_sequences_inner(
     // budget bound (`len - block_start <= block_max`, below) gives
     // `capacity - len >= 64` at every sequence, and the hot tiers assert it
     // instead of testing it.
-    out.reserve(block_max as usize + COPY_PAD);
+    let block_max = bound.max;
+    grow(out, block_max as usize + COPY_PAD)?;
     // COPYMATCH CUT 2 -- the RFC block bound, enforced as a RUNNING BUDGET.
     // One subtract-and-branch per sequence replaces the old per-sequence
     // `len > block_max` (a weak proxy: no single length exceeded it while the
@@ -1121,7 +1163,7 @@ fn decode_sequences_inner(
             let (litlen, matchlen, offset) = (q_ll[slot], q_ml[slot], q_off[slot]);
             let need = litlen as usize + matchlen as usize;
             if need > budget {
-                return Err(Error::Corruption);
+                return Err(bound.over);
             }
             budget -= need;
             let dst0 = out.len();
@@ -1204,7 +1246,7 @@ fn decode_sequences_inner(
             ($lit:expr, $off:expr, $mat:expr) => {{
                 let need = $lit as usize + $mat as usize;
                 if need > budget {
-                    return Err(Error::Corruption);
+                    return Err(bound.over);
                 }
                 budget -= need;
                 let dst0 = out.len();
@@ -1490,7 +1532,11 @@ fn decode_sequences_inner(
             let lit_rem = lits_len - lit_off;
             let l_ok = lit_rem.wrapping_sub(n);
             if ((b_ok | l_ok) as isize) < 0 {
-                return Err(Error::Corruption);
+                return Err(if (l_ok as isize) < 0 {
+                    Error::Corruption
+                } else {
+                    bound.over
+                });
             }
             budget = b_ok;
             // WIN 4: single branch, FORCED arithmetically like WIN 5 -- the setcc
@@ -1645,7 +1691,7 @@ fn decode_sequences_inner(
     // spelled with brackets.
     let rest = literals.get(lit_pos..).ok_or(Error::Corruption)?;
     if rest.len() > budget {
-        return Err(Error::Corruption);
+        return Err(bound.over);
     }
     {
         let _g = crate::prof::scope(crate::prof::Stage::DecSeqTail);
@@ -1815,6 +1861,7 @@ fn seq_table(
             // (256 bytes at most) instead of rebuilding it from its norm.
             let mut decode = prev.map(|t| t.decode).unwrap_or_default();
             decode.clear();
+            grow(&mut decode, predefined.len())?;
             decode.extend_from_slice(predefined);
             let accuracy_log = predefined.len().trailing_zeros() as u8;
             Ok((
@@ -1838,7 +1885,7 @@ fn seq_table(
             if usize::from(sym) > max_sym {
                 return Err(Error::Corruption);
             }
-            Ok((FseTable::rle(u16::from(sym)), 1))
+            Ok((FseTable::rle(u16::from(sym))?, 1))
         }
         // W26: recycle the previous table's allocation for the new build.
         2 => fse::read_ncount_into(prev, src, max_sym, max_log),

@@ -288,14 +288,40 @@ cargo add rusty_zstd
 
 ```toml
 [dependencies]
-rusty_zstd = "0.4"
+rusty_zstd = "0.5"
 
 # …or for embedded / wasm targets with no `std`:
-rusty_zstd = { version = "0.4", default-features = false, features = ["alloc"] }
+rusty_zstd = { version = "0.5", default-features = false, features = ["alloc"] }
 ```
 
 The minimum supported configuration is `no_std + alloc` — every entry point
 returns or fills a `Vec`, so `alloc` is required. MSRV is **1.85**.
+
+### Heap needed to decode on a small target
+
+An allocation that fails while decoding returns an error
+(`Error::ContentSizeTooLarge`), never a panic. The exceptions are the calls
+that cannot return one: `Dictionary::raw`, `Decompressor::set_dictionary` and
+`Decompressor::set_prefix`.
+
+What a frame needs depends mostly on its **output size** and on whether it
+**declares that size**, not on its window. A frame without a declared size
+makes the output buffer grow as it goes, and the old and new buffers are both
+live while it is copied. `zstd file` declares the size; `zstd < pipe` does not.
+
+| JSON, `zstd -3` | one-shot | streaming `Decompressor` |
+|---|---:|---:|
+| 16 KiB, size declared | 24 KiB | 28 KiB |
+| 16 KiB, not declared | 72 KiB | 140 KiB |
+| 64 KiB, size declared | 89 KiB | 105 KiB |
+| 64 KiB, not declared, 128 KiB window | 89 KiB with a 64 KiB limit | 169 KiB |
+| 64 KiB, not declared, 1-16 KiB window | 75-138 KiB | 151-165 KiB |
+
+These are the smallest heaps that worked for one sample of each, on a 64-bit
+host with a capped allocator. Other data needs more or less, and a real heap
+fragments, so leave a margin. To need the least: declare the size, use the
+one-shot API, and pass the most you accept to `decompress_with_limit`, which
+also bounds what is reserved.
 
 | Feature | Default | What it adds |
 |---|:--:|---|

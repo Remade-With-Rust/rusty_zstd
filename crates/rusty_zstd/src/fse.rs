@@ -133,15 +133,15 @@ pub(crate) struct FseTable {
 }
 
 impl FseTable {
-    pub(crate) fn rle(symbol: u16) -> Self {
-        Self {
-            decode: vec![FseEntry {
+    pub(crate) fn rle(symbol: u16) -> Result<Self, Error> {
+        Ok(Self {
+            decode: crate::grow::try_to_vec(&[FseEntry {
                 baseline: 0,
                 symbol: symbol as u8,
                 num_bits: 0,
-            }],
+            }])?,
             accuracy_log: 0,
-        }
+        })
     }
 
     /// W26 -- build into a RECYCLED buffer.
@@ -194,6 +194,7 @@ impl FseTable {
         }
         let table_size = 1usize << accuracy_log;
         decode.clear();
+        crate::grow::grow(decode, table_size)?;
         decode.resize(
             table_size,
             FseEntry {

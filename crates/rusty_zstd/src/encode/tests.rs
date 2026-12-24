@@ -176,7 +176,7 @@ fn silesia_mr_prefix_entropy_oracle() {
                     Vec::new(),
                     &mut lr,
                     &mut state,
-                    crate::frame::BLOCKSIZE_MAX,
+                    crate::compressed::BlockBound::new(crate::frame::BLOCKSIZE_MAX),
                 )
                 .unwrap_or_else(|e| panic!("block {block_i} literals: {e:?}"));
                 let lit_pos = got_lits
@@ -227,7 +227,7 @@ fn silesia_mr_prefix_entropy_oracle() {
                     &got_lits,
                     &mut decoded,
                     1u64 << params.window_log.min(31),
-                    crate::BLOCKSIZE_MAX,
+                    crate::compressed::BlockBound::new(crate::BLOCKSIZE_MAX),
                     &mut state,
                     &[],
                     0,

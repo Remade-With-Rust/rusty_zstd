@@ -141,6 +141,8 @@ mod encode;
 mod error;
 mod frame;
 mod fse;
+#[cfg(feature = "alloc")]
+mod grow;
 mod huffman;
 #[cfg(all(feature = "alloc", feature = "std"))]
 mod in_bench;
