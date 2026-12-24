@@ -673,6 +673,13 @@ fn parse_ncount(
     Ok((symbol, accuracy, pos.div_ceil(8).min(src.len())))
 }
 
+/// The largest symbol a Huffman weights table may give a probability: its
+/// symbols are the weights, and a weight is at most 11 (the format document,
+/// 0.4.9: "An FSE header that assigns a non-zero probability to a symbol
+/// greater than 11 is considered data corruption"). This was 255, so a table
+/// naming larger symbols passed as long as its stream never decoded them.
+const WEIGHT_MAX_SYMBOL: usize = 11;
+
 pub(crate) const DEFAULT_LL_NORM: [i16; 36] = [
     4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 1, 1, 1, 1, 1,
     -1, -1, -1, -1,
@@ -1804,7 +1811,7 @@ fn weights_into_body(dst: &mut [u8], src: &[u8], max_out: usize) -> Result<(usiz
     let recycled = WEIGHT_TBL.with(|c| c.borrow_mut().take());
     #[cfg(not(feature = "std"))]
     let recycled: Option<FseTable> = None;
-    let (table, n) = read_ncount_into(recycled, src, 255, 6)?;
+    let (table, n) = read_ncount_into(recycled, src, WEIGHT_MAX_SYMBOL, 6)?;
     if n >= src.len() {
         return Err(Error::Corruption);
     }
@@ -1892,7 +1899,7 @@ fn decompress_weights_inner(src: &[u8], max_out: usize) -> Result<(Vec<u8>, usiz
     let recycled = WEIGHT_TBL.with(|c| c.borrow_mut().take());
     #[cfg(not(feature = "std"))]
     let recycled: Option<FseTable> = None;
-    let (table, n) = read_ncount_into(recycled, src, 255, 6)?;
+    let (table, n) = read_ncount_into(recycled, src, WEIGHT_MAX_SYMBOL, 6)?;
     if n >= src.len() {
         return Err(Error::Corruption);
     }

@@ -549,3 +549,52 @@ fn reserved_content_sizes_are_corrupt() {
         Ok(&b"ABC"[..])
     );
 }
+
+/// 0.4.9: of the FSE table that compresses Huffman weights, "the maximum
+/// symbol value is 11": weights go from 0 to 11, so a table naming symbol 12
+/// or above is corrupt. RFC 8878 left it at 255, which libzstd 1.6.0 and
+/// before still accept.
+#[test]
+fn huffman_weights_table_stops_at_symbol_11() {
+    // Two weights, both 1, for literals 0 and 1; literal 2's weight is 2 by
+    // completion (RFC 8878 4.2.1). Codes: 0 is 00, 1 is 01, 2 is 1.
+    let frame = |dist: &[i32]| {
+        let log = 5;
+        let symbols = fse_symbols(dist, log);
+        let ones: Vec<u32> = (0..symbols.len())
+            .filter(|&s| symbols[s] == 1)
+            .map(|s| s as u32)
+            .collect();
+        // State1, then State2, and no bits after: State1's update has none to
+        // read, so the stream ends with State2's symbol (4.2.1.2).
+        let weights = backward(&[(ones[0], log), (ones[1], log)]);
+        let mut tree = table_description(dist, log);
+        tree.extend_from_slice(&weights);
+        tree.insert(0, tree.len() as u8); // headerByte: FSE, compressed size
+        let literals = [2u8, 0, 1, 2, 2];
+        let stream = backward(&[(1, 1), (0, 2), (1, 2), (1, 1), (1, 1)]);
+        let csize = tree.len() + stream.len();
+        let h = 2u32 | ((literals.len() as u32) << 4) | ((csize as u32) << 14);
+        let mut body = vec![h as u8, (h >> 8) as u8, (h >> 16) as u8];
+        body.extend_from_slice(&tree);
+        body.extend_from_slice(&stream);
+        body.push(0); // Number_of_Sequences
+        let mut f = header(10);
+        push_block(&mut f, true, 2, &body);
+        (f, literals)
+    };
+    // Symbols 0 to 11, each present.
+    let mut upto11 = [1i32; 12];
+    (upto11[0], upto11[1]) = (11, 11);
+    let (f, want) = frame(&upto11);
+    valid("weights table up to symbol 11", &f, None, &want);
+    // The same, with a point of symbol 0's moved to symbol 12.
+    let mut upto12 = [1i32; 13];
+    (upto12[0], upto12[1]) = (10, 11);
+    corrupt(
+        "weights table up to symbol 12",
+        &frame(&upto12).0,
+        None,
+        Error::Corruption,
+    );
+}
