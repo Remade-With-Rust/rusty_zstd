@@ -7,6 +7,53 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.5](https://github.com/Remade-With-Rust/rusty_zstd/compare/rusty_zstd-v0.5.4...rusty_zstd-v0.5.5) - 2026-12-24
+
+Six pull requests by [@rickeyski](https://github.com/rickeyski): a decoder that
+can be reused, faster compression of small inputs and three fixes. Thank you.
+With `std`, compressed output is byte-identical to 0.5.4.
+
+### Added
+
+- *(decode)* `Decompressor::decompress_into` and `decompress_into_with_limit`
+  decode whole frames and keep the decoder's tables from call to call, as
+  libzstd's reused `DCtx` does (#44, by @rickeyski)
+
+### Fixed
+
+- *(decode)* four-stream literal sections of 6 or 9 bytes, whose fourth stream is
+  empty, were refused though they are valid; sections of 4 bytes, below the
+  format's minimum of 6, were accepted. Both now agree with libzstd (#45, by
+  @rickeyski)
+- *(encode)* `no_std` builds take the same defaults as `std` builds: four had
+  drifted. **Compressed output of `no_std` builds changes**, and at level 3 it can
+  be larger: 86,237 bytes instead of 82,854 for 150 messages of 1 KiB (#46, by
+  @rickeyski)
+- *(profile)* the D10 and D11 decode arms, in `profile` builds only, refused
+  valid frames (#47, by @rickeyski)
+
+### Performance
+
+- *(encode)* the codes of a Huffman tree are counted from their lengths instead of
+  being read back from a decode table: 5% to 9% fewer instructions for inputs of
+  100 B to 4 KiB, as measured by the author (#48, by @rickeyski)
+- *(decode)* with `std`, the one-shot functions reuse their tables as well, one set
+  a thread. CPU cycles against 0.5.4, mean of three files: -15% at 100 B, -11% at
+  256 B, -9% at 1 KiB, -8% at 4 KiB, -5% at 16 KiB; with a dictionary -23% at 100 B
+  and -6% at 4 KiB
+
+### Changed
+
+- *(decode)* memory kept between calls: with `std`, up to 64 KiB a thread after a
+  one-shot call, freed when the thread ends; and a streaming `Decompressor` keeps
+  its tables after a frame ends, where it used to free them
+
+### Tests
+
+- *(decode)* 58 extra bits in one sequence, at every alignment (#49, by @rickeyski)
+- 1.5 million frames, most of them corrupted, gave the same bytes or the same error
+  in 0.5.4 and 0.5.5, and so did 1.5 million on decoders that were reused
+
 ## [0.5.4](https://github.com/Remade-With-Rust/rusty_zstd/compare/rusty_zstd-v0.5.3...rusty_zstd-v0.5.4) - 2026-12-24
 
 A new Huffman decoder for 64-bit x86. Compressed output, decoded output and every

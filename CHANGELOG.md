@@ -6,6 +6,16 @@ based on [Keep a Changelog](https://keepachangelog.com/); this project uses
 
 ## [Unreleased]
 
+### Released -- 0.5.5 (2026-12-24): six pull requests by @rickeyski (#44-#49)
+
+- `Decompressor::decompress_into`: whole frames on a reused decoder (#44). The
+  one-shot functions do the same behind the scenes, one set of tables a thread, at
+  most 64 KiB: 15% fewer cycles at 100 B, 8% at 4 KiB.
+- Literal sections of 6 and 9 bytes in four streams decode (#45); `no_std` builds
+  write what `std` builds write (#46); the D10/D11 profile arms work (#47); Huffman
+  codes without a decode table (#48); a test for 58 extra bits (#49).
+- Still behind: a reused C context, below 4 KiB and with a dictionary.
+
 ### Released -- 0.5.4 (2026-12-24): Huffman literals in assembly
 
 - `hufasm.rs` (x86-64, AVX2 and BMI2, `std`): three symbols a lookup, 11 to 13

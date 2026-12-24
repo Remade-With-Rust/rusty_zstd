@@ -69,7 +69,9 @@ These are the smallest heaps that worked for one sample of each, on a 64-bit
 host with a capped allocator, in a build without `std`. Other data needs more or
 less, and a real heap fragments, so leave a margin. With `std` on x86-64 the
 decoder trades memory for speed: up to 23 KiB more for these frames, and up to
-81 KiB of Huffman table for others. To need the least: declare the size, use the
+81 KiB of Huffman table for others. With `std`, a thread also keeps up to 64 KiB
+between one-shot calls. A streaming `Decompressor` keeps its tables from frame to
+frame, `std` or not. To need the least: declare the size, use the
 one-shot API, and pass the most you accept to `decompress_with_limit`, which
 also bounds what is reserved.
 
@@ -184,6 +186,22 @@ Other targets gain less: the sequence and Huffman loops are assembly only on
 x86-64, and Rust everywhere else. The method is in the
 [repository README](https://github.com/Remade-With-Rust/rusty_zstd#decode-in-the-codec);
 the tables that follow are from 0.4.0.
+
+**0.5.5: calls in a row share their tables.** The one-shot functions no longer
+allocate them anew for each frame (`std` builds), and a `Decompressor` can decode whole frames
+too, for callers that keep one; that API is [@rickeyski](https://github.com/rickeyski)'s.
+CPU cycles, mean of 100-frame sets cut from `xml`, `dickens` and `x-ray` at level 3:
+
+| frame | one-shot, against 0.5.4 | against `ZSTD_decompress` | our reused `Decompressor` against a reused `DCtx` |
+|---:|---:|---:|---:|
+| 100 B | -15% | 1.75× its speed | **0.94×** |
+| 256 B | -11% | 1.37× | **0.84×** |
+| 1 KiB | -9% | 1.26× | **0.85×** |
+| 4 KiB | -8% | 1.23× | 1.00× |
+| 16 KiB | -5% | 1.31× | 1.21× |
+
+With a dictionary, C's reused context stays well ahead on small frames: ours has
+0.57× its speed at 100 B and 0.78× at 4 KiB.
 
 **0.4.0: small frames decode 4–6× faster.** For data compressed one row per
 frame (SpaceDB-shaped JSON rows at level 3), decode time per row against 0.3.1

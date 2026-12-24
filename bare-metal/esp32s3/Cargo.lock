@@ -1243,7 +1243,7 @@ dependencies = [
 
 [[package]]
 name = "rusty_zstd"
-version = "0.5.4"
+version = "0.5.5"
 
 [[package]]
 name = "ryu"
