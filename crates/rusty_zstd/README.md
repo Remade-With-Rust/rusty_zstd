@@ -66,8 +66,10 @@ live while it is copied. `zstd file` declares the size; `zstd < pipe` does not.
 | 64 KiB, not declared, 1-16 KiB window | 70-88 KiB with a 64 KiB limit, 75-110 KiB without | 151-166 KiB |
 
 These are the smallest heaps that worked for one sample of each, on a 64-bit
-host with a capped allocator. Other data needs more or less, and a real heap
-fragments, so leave a margin. To need the least: declare the size, use the
+host with a capped allocator, in a build without `std`. Other data needs more or
+less, and a real heap fragments, so leave a margin. With `std` on x86-64 the
+decoder trades memory for speed: up to 23 KiB more for these frames, and up to
+81 KiB of Huffman table for others. To need the least: declare the size, use the
 one-shot API, and pass the most you accept to `decompress_with_limit`, which
 also bounds what is reserved.
 
@@ -166,20 +168,19 @@ release.
 
 ## Performance
 
-**0.5.3: decoding is 2.4× as fast as 0.5.2, and 1.2× as fast as C zstd 1.5.7**,
-on 64-bit x86 with BMI2, SSSE3 and `std`. Both decoders in one process on the
+**0.5.4: decoding is 1.3× as fast as C zstd 1.5.7** on 64-bit x86 with AVX2,
+BMI2 and `std`. (0.5.3 had made it 2.4× as fast as 0.5.2.) Both decoders in one process on the
 same frames (six silesia files capped at 8 MiB), our speed relative to C's:
 
 | decode | dickens | samba | x-ray | mozilla | nci | xml |
 |---|---:|---:|---:|---:|---:|---:|
-| L1 | **1.13×** | **1.17×** | 0.81× | **1.09×** | **1.24×** | **1.28×** |
-| L3 | **1.34×** | **1.28×** | 1.00× | **1.13×** | **1.31×** | **1.34×** |
-| L9 | **1.35×** | **1.30×** | **1.29×** | **1.13×** | **1.22×** | **1.29×** |
-| L19 | **1.44×** | **1.30×** | **1.37×** | **1.20×** | **1.24×** | **1.29×** |
+| L1 | **1.32×** | **1.31×** | **1.47×** | **1.19×** | **1.32×** | **1.34×** |
+| L3 | **1.37×** | **1.33×** | **1.39×** | **1.19×** | **1.33×** | **1.37×** |
+| L9 | **1.41×** | **1.32×** | **1.36×** | **1.16×** | **1.27×** | **1.32×** |
+| L19 | **1.46×** | **1.31×** | **1.42×** | **1.22×** | **1.33×** | **1.33×** |
 
-x-ray at L1 is almost all Huffman-coded literals, where C's assembly is still
-faster. Other targets gain less, since the sequence loop is assembly only on
-x86-64. The method is in the
+Other targets gain less: the sequence and Huffman loops are assembly only on
+x86-64, and Rust everywhere else. The method is in the
 [repository README](https://github.com/Remade-With-Rust/rusty_zstd#decode-in-the-codec);
 the tables that follow are from 0.4.0.
 

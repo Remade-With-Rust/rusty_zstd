@@ -60,8 +60,8 @@ reference**, ships the whole product surface rather than a decoder, and lands
 - **`#![deny(unsafe_code)]`, opted out item by item.** `unsafe` is used for the
   runtime-dispatched AVX2/NEON kernels in `simd.rs` and, more widely, in the hot
   decode and match-finding loops (bounds-check elision, unaligned loads, buffer
-  growth): 212 blocks in 16 modules, listed in [Where `unsafe` is
-  used](#where-unsafe-is-used) and kept current by CI. Every SIMD kernel keeps
+  growth). Every block is counted, by module, in [Where `unsafe` is
+  used](#where-unsafe-is-used), a table CI keeps current. Every SIMD kernel keeps
   its scalar twin as the oracle and the fallback, gated equal in the test suite.
 - **Zero dependencies.** Not "few" — the published library's dependency tree is
   empty. It builds on `wasm32-unknown-unknown` and on `no_std + alloc`.
@@ -77,9 +77,10 @@ reference**, ships the whole product surface rather than a decoder, and lands
 
 ### Performance — measured and honestly reported
 
-**0.5.3: decoding is 2.4× as fast as 0.5.2, and 1.2× as fast as C zstd 1.5.7**
-on 64-bit x86 with BMI2. Averages over silesia files; the table and the one
-file C still wins are [below](#decode-in-the-codec). The next two tables are
+**0.5.4: decoding is 1.3× as fast as C zstd 1.5.7** on 64-bit x86 with AVX2 and
+BMI2, and ahead of it on every file and level we time. 0.5.3 had made it 2.4× as
+fast as 0.5.2. An average over silesia files; the table is
+[below](#decode-in-the-codec). The next two tables are
 from 0.4.0 and have not been measured again.
 
 **0.4.0: small frames decode 4–6× faster.** Databases that compress each row
@@ -162,28 +163,27 @@ So in the codec, C's encoder leads at L1 (by 6–11%, except x-ray) and L3 (by
 
 #### Decode in the codec
 
-Measured for **0.5.3**, both decoders on the same frames, made by C's `zstd`:
+Measured for **0.5.4**, both decoders on the same frames, made by C's `zstd`:
 
 | decode | dickens | samba | x-ray | mozilla | nci | xml |
 |---|---:|---:|---:|---:|---:|---:|
-| L1 | **1.13×** | **1.17×** | 0.81× | **1.09×** | **1.24×** | **1.28×** |
-| L3 | **1.34×** | **1.28×** | 1.00× | **1.13×** | **1.31×** | **1.34×** |
-| L9 | **1.35×** | **1.30×** | **1.29×** | **1.13×** | **1.22×** | **1.29×** |
-| L19 | **1.44×** | **1.30×** | **1.37×** | **1.20×** | **1.24×** | **1.29×** |
+| L1 | **1.32×** | **1.31×** | **1.47×** | **1.19×** | **1.32×** | **1.34×** |
+| L3 | **1.37×** | **1.33×** | **1.39×** | **1.19×** | **1.33×** | **1.37×** |
+| L9 | **1.41×** | **1.32×** | **1.36×** | **1.16×** | **1.27×** | **1.32×** |
+| L19 | **1.46×** | **1.31×** | **1.42×** | **1.22×** | **1.33×** | **1.33×** |
 
-The mean is 1.22×. For 0.4.0 the same cells read 0.42–0.86×, by an older method
-in which each side decoded its own encoder's frames. Most of the gain is in the
-sequence loop, which is assembly on x86-64 (`seqasm.rs`) and Rust on every other
-target, where the gain is smaller. **x-ray at L1 is 99.8% Huffman-coded
-literals, which that loop never sees, and C's assembly Huffman decoder is 1.24×
-faster than ours.** That is the next thing to work on.
+The mean is 1.32×; it was 1.22× for 0.5.3, where C still won x-ray at L1 (0.81×).
+For 0.4.0 the same cells read 0.42–0.86×, by an older method in which each side
+decoded its own encoder's frames. On x86-64 the sequence loop (`seqasm.rs`) and
+the Huffman loop (`hufasm.rs`) are assembly. On every other target both are Rust,
+and the gain is smaller.
 
-<sub>2026-12-23, i7-14650HX. Our decoder and libzstd 1.5.7's official Windows
+<sub>2026-12-24, i7-14650HX. Our decoder and libzstd 1.5.7's official Windows
 DLL (gcc 14.2, its Huffman assembly included) take turns in one process, both
 one-shot into the same buffer, on 8 MiB heads without checksums. CPU cycles of
 the thread, each side's best of 14 short runs on each of two cores; the PC was
-busy, the two cores agree within 6% on every cell and the odd and even runs
-within 4%. Method: [`tools/cyclebench`](tools/cyclebench/README.md).</sub>
+busy, the two cores agree within 7% on every cell and the odd and even runs
+within 5%. Method: [`tools/cyclebench`](tools/cyclebench/README.md).</sub>
 
 **Judge end-user experience from the first two tables, codec work from these
 two.** The CLI's decode lead was measured on 0.4.0 and was C's file writing, not
@@ -266,6 +266,7 @@ match finders' hot loops. The full count, per module, over non-test code:
 | `simd.rs` | 24 | 12 | 0 | 0 | 0 | 34 | 0 |
 | `fse.rs` | 18 | 2 | 15 | 0 | 0 | 0 | 12 |
 | `encode.rs` | 15 | 3 | 5 | 0 | 0 | 0 | 2 |
+| `hufasm.rs` | 13 | 5 | 0 | 0 | 0 | 9 | 0 |
 | `rowfind.rs` | 13 | 2 | 4 | 0 | 0 | 9 | 0 |
 | `encode/knobs.rs` | 12 | 1 | 8 | 3 | 3 | 0 | 7 |
 | `encode/tree.rs` | 10 | 0 | 11 | 0 | 1 | 0 | 9 |
@@ -277,7 +278,7 @@ match finders' hot loops. The full count, per module, over non-test code:
 | `ldm.rs` | 3 | 0 | 3 | 0 | 0 | 0 | 3 |
 | `profclock.rs` | 2 | 0 | 0 | 0 | 0 | 0 | 0 |
 | `seqasm.rs` | 2 | 1 | 0 | 0 | 0 | 0 | 1 |
-| **17 modules** | **214** | **32** | **129** | **32** | **18** | **61** | **88** |
+| **18 modules** | **227** | **37** | **129** | **32** | **18** | **70** | **88** |
 <!-- unsafe-census:end -->
 
 <sub>Generated by [`tools/unsafe_census.py`](tools/unsafe_census.py) and checked
@@ -344,8 +345,10 @@ live while it is copied. `zstd file` declares the size; `zstd < pipe` does not.
 | 64 KiB, not declared, 1-16 KiB window | 75-138 KiB | 151-165 KiB |
 
 These are the smallest heaps that worked for one sample of each, on a 64-bit
-host with a capped allocator. Other data needs more or less, and a real heap
-fragments, so leave a margin. To need the least: declare the size, use the
+host with a capped allocator, in a build without `std`. Other data needs more or
+less, and a real heap fragments, so leave a margin. With `std` on x86-64 the
+decoder trades memory for speed: up to 23 KiB more for these frames, and up to
+81 KiB of Huffman table for others. To need the least: declare the size, use the
 one-shot API, and pass the most you accept to `decompress_with_limit`, which
 also bounds what is reserved.
 
@@ -530,8 +533,8 @@ scalar twins run and the output is identical.
       (see Performance above), partly on its write path
 - [ ] Mission §7's exit bars: compress within **1.25×** of C at L1/L3 (met in
       the codec except x-ray at L3, 1.33×) and decompress within **1.11×** in
-      the codec (met by 0.5.3 on x86-64 with BMI2 except x-ray at L1, 1.24×; on
-      average it is 1.22× as fast as C)
+      the codec (met by 0.5.4 on x86-64 with AVX2 and BMI2, where it is faster than
+      C in every cell and 1.32× as fast on average)
 - [ ] Legacy frame decode (v0.1–v0.7), behind the `legacy` feature
 - [ ] The optional C ABI `cdylib`, so existing C callers can relink
 
