@@ -3090,17 +3090,35 @@ fn segment_histograms(lits: &[u8], n_streams: u32) -> Vec<[u32; 256]> {
     v
 }
 
+/// P10: the four segments are counted in lockstep, each into its own table.
+/// That is what `hist_count`'s four sub-tables are for -- consecutive equal
+/// bytes increment different tables, so no increment waits on the one before
+/// -- with the segments' own tables as the four: no sub-tables to zero (3 KiB
+/// a segment) and none to fold in (768 adds a segment). The fourth segment is
+/// the shortest; the first three's last bytes are counted after the lockstep.
+/// Counts are counts, so the histograms are the same.
 fn segment_histograms_fill(lits: &[u8], segs: &mut [[u32; 256]]) {
+    debug_assert_eq!(segs.len(), 4);
+    let [h0, h1, h2, h3] = segs else {
+        return;
+    };
+    // As RFC 8878's Jump_Table sizes the streams: three segments of
+    // `(n + 3) / 4`, the last takes the rest.
     let chunk = lits.len().div_ceil(4);
-    let mut off = 0usize;
-    for (i, h) in segs.iter_mut().enumerate() {
-        let end = if i == 3 {
-            lits.len()
-        } else {
-            (off + chunk).min(lits.len())
-        };
-        hist_count(&lits[off..end], h);
-        off = end;
+    let (s0, rest) = lits.split_at(chunk.min(lits.len()));
+    let (s1, rest) = rest.split_at(chunk.min(rest.len()));
+    let (s2, s3) = rest.split_at(chunk.min(rest.len()));
+    for (((&a, &b), &c), &d) in s0.iter().zip(s1).zip(s2).zip(s3) {
+        h0[usize::from(a)] += 1;
+        h1[usize::from(b)] += 1;
+        h2[usize::from(c)] += 1;
+        h3[usize::from(d)] += 1;
+    }
+    let m = s3.len();
+    for (h, seg) in [(h0, s0), (h1, s1), (h2, s2)] {
+        for &x in seg.get(m..).unwrap_or(&[]) {
+            h[usize::from(x)] += 1;
+        }
     }
 }
 
@@ -3220,11 +3238,15 @@ fn pack_huff_section_into(
     Ok(out)
 }
 
+/// The most literals [`literals_worth_huffman`] samples.
+#[cfg(feature = "alloc")]
+const WORTH_SAMPLE: usize = 1024;
+
 /// Cheap sample: skip Huffman when the alphabet looks uniform (incompressible).
 /// C `ZSTD_compressLiterals` bails out the same way instead of encoding then discarding.
 #[cfg(feature = "alloc")]
 pub(crate) fn literals_worth_huffman(lits: &[u8]) -> bool {
-    const SAMPLE: usize = 1024;
+    const SAMPLE: usize = WORTH_SAMPLE;
     if lits.len() < 64 {
         return true;
     }
@@ -3243,6 +3265,17 @@ pub(crate) fn literals_worth_huffman(lits: &[u8]) -> bool {
         i += step;
         n += 1;
     }
+    worth_huffman_from(&freq, n, lits.len())
+}
+
+/// The test of [`literals_worth_huffman`] on a sample's histogram: `freq`
+/// counts `n` sampled literals of a section of `len`.
+///
+/// P10: for a section of at most `WORTH_SAMPLE` literals the sample is every
+/// literal in order, so `encode_literals_section_into` runs this on the
+/// histogram it builds anyway instead of counting the literals twice.
+#[cfg(feature = "alloc")]
+fn worth_huffman_from(freq: &[u32; 256], n: u32, len: usize) -> bool {
     if n == 0 {
         return true;
     }
@@ -3293,7 +3326,7 @@ pub(crate) fn literals_worth_huffman(lits: &[u8]) -> bool {
     // warrants -- the safe direction, and it is why this cannot regress the
     // large-literal corpora the entropy fix was built for.
     let distinct = freq.iter().filter(|&&f| f != 0).count() as u64;
-    if distinct.saturating_mul(2) >= lits.len() as u64 {
+    if distinct.saturating_mul(2) >= len as u64 {
         return false;
     }
     let sum_sq: u64 = freq.iter().map(|&f| u64::from(f) * u64::from(f)).sum();
@@ -3364,17 +3397,11 @@ pub(crate) fn encode_literals_section_into(
         write_raw_or_rle_into(dst, lits, false);
         return Ok(HuffUpdate::Unchanged);
     }
-    if n >= 64 && !literals_worth_huffman(lits) {
+    // A longer section is sampled: test it before counting it.
+    if n as usize > WORTH_SAMPLE && !literals_worth_huffman(lits) {
         write_raw_or_rle_into(dst, lits, false);
         return Ok(HuffUpdate::Unchanged);
     }
-
-    crate::prof::note_lit_try(0);
-    let raw_len = raw_section_len(n);
-    // `None` = raw is still the best candidate.
-    let mut best: Option<Vec<u8>> = None;
-    let mut best_len = raw_len;
-    let mut update = HuffUpdate::Unchanged;
     // libzstd `ZSTD_compressLiterals`: 1-stream iff regen < 256, else 4-stream.
     let preferred: u32 = if n >= 256 { 4 } else { 1 };
 
@@ -3405,6 +3432,21 @@ pub(crate) fn encode_literals_section_into(
             freq[s] += c;
         }
     }
+    // P10: a section of at most WORTH_SAMPLE literals is sampled whole, so the
+    // sample's histogram is `freq` and the test runs on it; counting the
+    // literals a second time for it was 6.5K instructions in a 1 KiB message.
+    if n >= 64 && n as usize <= WORTH_SAMPLE && !worth_huffman_from(&freq, n, lits.len()) {
+        write_raw_or_rle_into(dst, lits, false);
+        return Ok(HuffUpdate::Unchanged);
+    }
+
+    crate::prof::note_lit_try(0);
+    let raw_len = raw_section_len(n);
+    // `None` = raw is still the best candidate.
+    let mut best: Option<Vec<u8>> = None;
+    let mut best_len = raw_len;
+    let mut update = HuffUpdate::Unchanged;
+
     // Explicit match, not `.and_then(closure)`: the closure outlines and
     // carries write_tree's shifts as baseline code inside the twin.
     let new_tbl = match build_ctable_from_freq(&freq) {
@@ -4100,6 +4142,38 @@ mod tests {
         assert_eq!(sec[0] & 3, 0, "incomp literals should be raw");
     }
 
+    /// P10 moved the worth test for sections of 64 to `WORTH_SAMPLE` literals
+    /// onto the section's own histogram. This pins that it still runs there:
+    /// sections whose alphabet is half their length go out raw, as before,
+    /// though Huffman would code them smaller (the alphabet rule is a speed
+    /// gate). Two fewer distinct bytes and the same section goes Huffman.
+    #[test]
+    fn wide_alphabet_sections_stay_raw() {
+        for len in [64usize, 100, 200, 300, 512] {
+            for distinct in [len / 2, len / 2 - 1] {
+                // One byte fills what the others leave; each other byte once.
+                let mut lits = vec![0u8; len - (distinct - 1)];
+                lits.extend((1..distinct).map(|b| b as u8));
+                let raw = len + 2;
+                let ct = build_ctable(&lits).expect("ctable");
+                let streams = if len >= 256 {
+                    encode_4_streams(&ct, &lits).expect("4 streams").len()
+                } else {
+                    ct.encode_stream(&lits).expect("stream").len()
+                };
+                let huff = write_tree(&ct).expect("tree").len() + streams + 5;
+                assert!(huff < raw, "len {len}: Huffman {huff} >= raw {raw}");
+                let (sec, _) = encode_literals_section(&lits, None).expect("section");
+                if distinct * 2 >= len {
+                    assert_eq!(sec[0] & 3, 0, "len {len}, {distinct} distinct: raw");
+                    assert_eq!(sec.len(), raw, "len {len}");
+                } else {
+                    assert_eq!(sec[0] & 3, 2, "len {len}, {distinct} distinct: Huffman");
+                }
+            }
+        }
+    }
+
     #[test]
     fn fox_literals_still_huffman() {
         let fox = b"The quick brown fox jumps over the lazy dog. 0123456789.\n";
@@ -4527,6 +4601,84 @@ mod tests {
         }
         for (mx, &hit) in seen.iter().enumerate().skip(1) {
             assert!(hit, "no table reached max_nbits={mx}");
+        }
+    }
+
+    /// P10: up to `WORTH_SAMPLE` literals, the sampled test and the test on
+    /// the section's histogram are the same test. Alphabets from 2 to 256
+    /// symbols, uniform and skewed, so both answers occur near the threshold.
+    #[test]
+    fn worth_test_on_the_section_histogram() {
+        let mut x = 0xD1B5_4A32_D192_ED03u64;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let (mut yes, mut no) = (0, 0);
+        for case in 0..4000usize {
+            let len = 64 + case % (WORTH_SAMPLE - 63);
+            let alpha = 2 + next() % 255;
+            let skew = case % 3;
+            let lits: Vec<u8> = (0..len)
+                .map(|_| {
+                    let r = next() % alpha;
+                    (if skew == 0 { r } else { r.min(next() % alpha) }) as u8
+                })
+                .collect();
+            let mut freq = [0u32; 256];
+            for &b in &lits {
+                freq[usize::from(b)] += 1;
+            }
+            let want = literals_worth_huffman(&lits);
+            assert_eq!(
+                worth_huffman_from(&freq, len as u32, len),
+                want,
+                "case {case}, len {len}, alphabet {alpha}"
+            );
+            if want {
+                yes += 1;
+            } else {
+                no += 1;
+            }
+        }
+        assert!(yes > 500 && no > 500, "{yes} worth, {no} not");
+    }
+
+    /// P10: the lockstep segment counts are each segment's plain count, at
+    /// every length up to 1,100 and with long runs of one byte.
+    #[test]
+    fn segment_histograms_count_each_segment() {
+        let mut x = 0x5851_F42D_4C95_7F2Du64;
+        for len in 0..1100usize {
+            let lits: Vec<u8> = (0..len)
+                .map(|i| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    // Runs every so often: what the four tables are for.
+                    if (i / 37) % 3 == 0 {
+                        b' '
+                    } else {
+                        x as u8 % 40
+                    }
+                })
+                .collect();
+            let mut got = Vec::new();
+            segment_histograms_into(&lits, 4, &mut got);
+            let chunk = len.div_ceil(4);
+            let mut off = 0;
+            for (i, h) in got.iter().enumerate() {
+                let end = if i == 3 { len } else { (off + chunk).min(len) };
+                let mut want = [0u32; 256];
+                for &b in &lits[off..end] {
+                    want[usize::from(b)] += 1;
+                }
+                assert_eq!(h, &want, "len {len}, segment {i}");
+                off = end;
+            }
+            assert_eq!(got.len(), 4);
         }
     }
 
