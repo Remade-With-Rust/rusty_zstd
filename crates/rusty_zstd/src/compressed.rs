@@ -535,19 +535,26 @@ fn decode_huff_streams(
     if s1 == 0 || s2 == 0 || s3 == 0 || s4 == 0 {
         return Err(Error::Corruption);
     }
+    // RFC 8878 sizes the four segments from Regenerated_Size alone: the
+    // first three decode `(Regenerated_Size + 3) / 4` bytes each and the
+    // fourth the rest, "which may be up to 3 bytes smaller" -- so it is EMPTY
+    // when Regenerated_Size is 6 or 9, and its stream must then hold no
+    // symbol (`decode_4x` still checks it is consumed exactly). The format
+    // also requires "a minimum of 6 bytes ... for the 4 streams mode", which
+    // is what makes the three full segments fit: `3 * chunk <= n` for every
+    // `n >= 6`.
+    //
+    // The old check had both edges wrong: it rejected the valid empty fourth
+    // segment (6 and 9) and accepted 4 literals, which the minimum rules
+    // out. libzstd 1.5.7 and 1.6.0 agree with the RFC on all of these.
     let n = out.len();
-    let chunk = regen.div_ceil(4) as usize;
-    if chunk == 0 || n < 4 {
+    if n < 6 {
         return Err(Error::Corruption);
     }
-    let (d0, rest_d) = out.split_at_mut(chunk.min(n));
-    let n1 = rest_d.len();
-    let (d1, rest_d) = rest_d.split_at_mut(chunk.min(n1));
-    let n2 = rest_d.len();
-    let (d2, d3) = rest_d.split_at_mut(chunk.min(n2));
-    if d0.is_empty() || d1.is_empty() || d2.is_empty() || d3.is_empty() {
-        return Err(Error::Corruption);
-    }
+    let chunk = n.div_ceil(4);
+    let (d0, rest_d) = out.split_at_mut(chunk);
+    let (d1, rest_d) = rest_d.split_at_mut(chunk);
+    let (d2, d3) = rest_d.split_at_mut(chunk);
     // D13 REFUTED, recorded: replacing these four running-offset slices with a
     // `split_at` chain measured **+45** and grew the function 308 -> 310. It
     // did drive the pads to zero -- and that was not worth it. `split_at`
