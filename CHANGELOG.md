@@ -6,7 +6,7 @@ based on [Keep a Changelog](https://keepachangelog.com/); this project uses
 
 ## [Unreleased]
 
-### Released -- 0.5.3 (2026-12-23): decoding on small heaps (#43)
+### Released -- 0.5.3 (2026-12-24): decoding on small heaps (#43)
 
 Reported by [@rickeyski](https://github.com/rickeyski), from an ESP32.
 
@@ -41,7 +41,7 @@ Reported by [@rickeyski](https://github.com/rickeyski), from an ESP32.
   targets and now runs the tests on one (`tests/format_corners.rs`).
 - Still open: the streaming decoder's footprint. It no longer panics, but needs
   up to 169 KiB for that same 64 KiB.
-- rusty_alloc 2.7.1, thoth 0.4.0.
+- rusty_alloc 2.8.0, thoth 0.4.0.
 
 ### Released -- 0.5.2 (2026-12-09): a `zstd` compat shim, rusty_alloc 2.7.0
 

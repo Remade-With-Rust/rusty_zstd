@@ -13,7 +13,7 @@ description = "rusty_alloc seam for rusty_zstd deliverables — never depend on 
 publish = false
 
 [dependencies]
-rusty_alloc-api = { version = "2.7.1" }
+rusty_alloc-api = { version = "2.8.0" }
 
 [lints]
 workspace = true

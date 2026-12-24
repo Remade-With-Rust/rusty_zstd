@@ -100,20 +100,20 @@ dependencies = [
 
 [[package]]
 name = "rusty_alloc"
-version = "2.7.1"
+version = "2.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f8aae4a014f5e5363a9535d76e58716cacc70b4ddbd33fdaea18b9753aceebfd"
+checksum = "db5cff81a35e0067fb9a0814e5d0b06e3c85a00af0c9340d5db77b82df720597"
 dependencies = [
  "libc",
  "portable-atomic",
- "windows-sys",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
 name = "rusty_alloc-api"
-version = "2.7.1"
+version = "2.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e165d7d3a7b35ca2accf64684dc3de46890f8836901385b2d074bb3da7375611"
+checksum = "152e4fbecf123b2274b8f77e7ec95b5dcfb09eea0285650bb5687183cc65f976"
 dependencies = [
  "rusty_alloc",
 ]
@@ -143,7 +143,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "windows-sys",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -257,6 +257,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f0805222e57f7521d6a62e36fa9163bc891acd422f971defe97d64e70d0a4fe5"
 
 [[package]]
+name = "windows-link"
+version = "0.101.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f4e57b2aae53a240c62b65069a63eaf8d5fa747f5d0d8e670c5210a98847bce4"
+
+[[package]]
 name = "windows-sys"
 version = "0.60.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -266,12 +272,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "windows-sys"
+version = "0.101.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eed2df9f5f458664c87437f6758f0d93085b06433bf66b2b84c23c19f3d2012c"
+dependencies = [
+ "windows-link 0.101.0",
+]
+
+[[package]]
 name = "windows-targets"
 version = "0.53.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4945f9f551b88e0d65f3db0bc25c33b8acea4d9e41163edf90dcd0b19f9069f3"
 dependencies = [
- "windows-link",
+ "windows-link 0.2.1",
  "windows_aarch64_gnullvm",
  "windows_aarch64_msvc",
  "windows_i686_gnu",

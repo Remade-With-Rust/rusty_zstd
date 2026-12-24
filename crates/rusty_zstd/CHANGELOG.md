@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.5.3](https://github.com/Remade-With-Rust/rusty_zstd/compare/rusty_zstd-v0.5.2...rusty_zstd-v0.5.3) - 2026-12-23
+## [0.5.3](https://github.com/Remade-With-Rust/rusty_zstd/compare/rusty_zstd-v0.5.2...rusty_zstd-v0.5.3) - 2026-12-24
 
 Decoding on small heaps, and faster decoding. The first half starts from
 [#43](https://github.com/Remade-With-Rust/rusty_zstd/issues/43), reported by
@@ -97,7 +97,7 @@ Huffman-coded literals; the README has every cell.
 ### Changed
 
 - *(docs)* the README says how much heap decoding needs (#43)
-- *(alloc)* the CLI, bench and ESP32-S3 firmware move to rusty_alloc 2.7.1 (was
+- *(alloc)* the CLI, bench and ESP32-S3 firmware move to rusty_alloc 2.8.0 (was
   2.7.0), and the CLI to thoth 0.4.0 (was 0.3.0)
 
 ## [0.5.2](https://github.com/Remade-With-Rust/rusty_zstd/compare/rusty_zstd-v0.5.1...rusty_zstd-v0.5.2) - 2026-12-09
