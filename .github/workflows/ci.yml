@@ -69,6 +69,9 @@ jobs:
       # arm-keying gate runs there.
       - name: Digest arm keys
         run: cargo test -p rusty_zstd --release --features bench-arms --test digest_arms
+      # The D10/D11 decode-ahead arms are read only in `profile` builds.
+      - name: Decode arms decode the same bytes
+        run: cargo test -p rusty_zstd --release --features profile --test decode_arms
       # Issue #43: every allocation the decoder makes is refused in turn and
       # must come back as an error. The `Test` step runs this with `std`; this
       # is the `no_std + alloc` code an embedded target gets.
