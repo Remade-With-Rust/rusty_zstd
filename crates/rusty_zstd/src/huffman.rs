@@ -306,6 +306,12 @@ impl HuffmanTable {
         })
     }
 
+    /// The heap memory of its tables.
+    #[cfg(feature = "std")]
+    pub(crate) fn heap_bytes(&self) -> usize {
+        2 * self.table.capacity() + 4 * self.table_x2.capacity() + self.wide.heap_bytes()
+    }
+
     /// [`Self::try_clone`] into an earlier table's allocations, when there is one.
     pub(crate) fn try_clone_into(&self, donor: Option<Self>) -> Result<Self, Error> {
         let Some(mut d) = donor else {

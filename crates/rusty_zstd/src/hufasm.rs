@@ -203,6 +203,10 @@ impl Wide {
         &self.buf[..1 << self.bits]
     }
 
+    pub(crate) fn heap_bytes(&self) -> usize {
+        4 * self.buf.capacity()
+    }
+
     /// Forget the table and keep its memory.
     pub(crate) fn clear(&mut self) {
         self.bits = 0;

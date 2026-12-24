@@ -273,15 +273,36 @@ fn decompress_into_history(
     out: &mut Vec<u8>,
     out_cap: usize,
 ) -> Result<(), Error> {
-    decompress_into_state(
-        src,
-        opts,
-        dict,
-        prefix,
-        out,
-        out_cap,
-        &mut BlockState::new(),
-    )
+    // With `std` the one-shot calls reuse a decoder's memory too, one a thread:
+    // for a small frame, allocating its tables is a good part of the work.
+    #[cfg(feature = "std")]
+    let mut state = ONE_SHOT
+        .try_with(core::cell::Cell::take)
+        .ok()
+        .flatten()
+        .unwrap_or_else(BlockState::new);
+    #[cfg(not(feature = "std"))]
+    let mut state = BlockState::new();
+    decompress_into_state(src, opts, dict, prefix, out, out_cap, &mut state)?;
+    // Not after an error, and not if large frames made it large: they gain
+    // nothing from it, and the thread would hold the memory for good.
+    #[cfg(feature = "std")]
+    if state.heap_bytes() <= ONE_SHOT_KEEPS {
+        let _ = ONE_SHOT.try_with(|c| c.set(Some(state)));
+    }
+    Ok(())
+}
+
+/// The most memory a thread keeps between one-shot calls.
+#[cfg(feature = "std")]
+const ONE_SHOT_KEEPS: usize = 64 << 10;
+
+#[cfg(feature = "std")]
+std::thread_local! {
+    /// The state of this thread's last one-shot call, for its allocations only:
+    /// every frame starts from [`BlockState::reset`].
+    static ONE_SHOT: core::cell::Cell<Option<BlockState>> =
+        const { core::cell::Cell::new(None) };
 }
 
 /// [`decompress_into_history`] over a caller's [`BlockState`], whose tables'

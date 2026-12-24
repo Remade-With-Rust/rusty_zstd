@@ -223,6 +223,25 @@ impl BlockState {
         }
     }
 
+    /// The heap memory of its buffer and its tables, spares included.
+    #[cfg(feature = "std")]
+    pub(crate) fn heap_bytes(&self) -> usize {
+        let huff = |t: &Option<HuffmanTable>| t.as_ref().map_or(0, HuffmanTable::heap_bytes);
+        let fse = |t: &Option<FseTable>| {
+            t.as_ref().map_or(0, |t| {
+                t.decode.capacity() * core::mem::size_of::<fse::FseEntry>()
+            })
+        };
+        let s = &self.spare;
+        self.lit_buf.capacity()
+            + huff(&self.huff)
+            + huff(&s.huff)
+            + [&self.ll, &self.of, &self.ml, &s.ll, &s.of, &s.ml]
+                .map(fse)
+                .iter()
+                .sum::<usize>()
+    }
+
     /// Start a frame: no tables and the initial repeat offsets, or the
     /// dictionary's tables and offsets, built over this state's allocations.
     /// Everything that decodes frames calls this at each frame start rather

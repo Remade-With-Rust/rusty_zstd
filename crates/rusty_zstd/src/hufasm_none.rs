@@ -27,6 +27,11 @@ impl Wide {
         false
     }
 
+    #[cfg(feature = "std")]
+    pub(crate) fn heap_bytes(&self) -> usize {
+        0
+    }
+
     #[inline(always)]
     pub(crate) fn clear(&mut self) {}
 
