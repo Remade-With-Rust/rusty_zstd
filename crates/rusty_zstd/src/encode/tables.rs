@@ -54,6 +54,9 @@ pub(crate) struct MatchTables {
     /// of frame output, where a dictionary's seeded reps may exceed the
     /// window. Past it they may not (issue #23); set per block.
     pub(crate) far_reps_ok: bool,
+    /// This block is a one-shot frame's last: the finders skip the statistics
+    /// they would leave for the next one.
+    pub(crate) frame_ends: bool,
     /// Sequences the previous block produced, used to size the next block's
     /// `seqs` reservation. A fixed fraction of the block length cannot work:
     /// nci needs ~4k slots per 128 KiB block while sao needs ~357, and
@@ -340,6 +343,7 @@ impl Clone for MatchTables {
             rows: crate::rowfind::RowTable::default(),
             frame_start: self.frame_start,
             far_reps_ok: self.far_reps_ok,
+            frame_ends: self.frame_ends,
             last_nseq: self.last_nseq,
             step_pick: self.step_pick,
             step_used: self.step_used,
@@ -772,6 +776,7 @@ impl MatchTables {
             },
             frame_start: 0,
             far_reps_ok: true,
+            frame_ends: false,
             last_nseq: 0,
             step_pick: 0,
             step_used: 0,

@@ -383,6 +383,10 @@ pub(crate) struct EntropyState {
     ll: Option<alloc::sync::Arc<RetainedTable>>,
     of: Option<alloc::sync::Arc<RetainedTable>>,
     ml: Option<alloc::sync::Arc<RetainedTable>>,
+    /// The block being coded is the frame's last, so nothing will read the
+    /// tables it makes: they are dropped instead of kept. A small message is
+    /// one such block, and keeping its tables was four allocations.
+    ends: bool,
 }
 
 impl EntropyState {
@@ -868,6 +872,7 @@ fn encode_block_run(
         let last = b.last_run && end == b.data_end;
         let before_block = out.len();
         tables.far_reps_ok = end - payload_off <= window;
+        tables.frame_ends = last;
         encode_block(
             out,
             workspace,

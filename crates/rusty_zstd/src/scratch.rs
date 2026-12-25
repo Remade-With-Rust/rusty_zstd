@@ -300,10 +300,11 @@ pub fn take_pool_census() -> (u64, u64, u64, u64, u64) {
 
 /// How many buffers one slot's free list holds.
 ///
-/// This was a bare `6` and it was STARVING the pool: a block hands back three
-/// ncount headers plus their losing candidates, and anything past the cap is
-/// dropped -- freed, so the next `pool_take` that wants it allocates. Measured
-/// at 6: **78.2% hit rate, 1,437 misses and 708 drops** over four corpora.
+/// Anything past the cap is dropped -- freed, so the next `pool_take` that
+/// wants it allocates. The counts below were taken when a block also handed
+/// back its ncount headers, which are on the stack now, so the pool sees less
+/// traffic than they show. Measured at 6 then: **78.2% hit rate, 1,437 misses
+/// and 708 drops** over four corpora.
 ///
 /// REFUTED TWICE, recorded. Raising it to 32 changed hits and misses NOT AT
 /// ALL -- first at a 78.2% hit rate (5,167 / 1,437 both ways), and again after
@@ -376,3 +377,30 @@ macro_rules! pool_slot {
 
 #[cfg(all(not(feature = "std"), feature = "alloc"))]
 pub(crate) use pool_slot;
+
+/// A short byte string on the stack: a table description on its way into the
+/// output. These were pooled `Vec`s, and a small message builds up to five of
+/// them, each paying two thread-local round trips for a few dozen bytes.
+#[cfg(feature = "alloc")]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct StackBuf<const N: usize> {
+    pub(crate) b: [u8; N],
+    pub(crate) n: usize,
+}
+
+#[cfg(feature = "alloc")]
+impl<const N: usize> Default for StackBuf<N> {
+    #[inline(always)]
+    fn default() -> Self {
+        Self { b: [0; N], n: 0 }
+    }
+}
+
+#[cfg(feature = "alloc")]
+impl<const N: usize> core::ops::Deref for StackBuf<N> {
+    type Target = [u8];
+    #[inline(always)]
+    fn deref(&self) -> &[u8] {
+        self.b.get(..self.n).unwrap_or(&[])
+    }
+}

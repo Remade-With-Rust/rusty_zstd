@@ -657,7 +657,7 @@ fn huffman_literals_emitted_on_text() {
     assert_eq!(sec[0] & 3, 2, "expected Huffman Compressed literals");
     match upd {
         crate::huffman::HuffUpdate::New(_) => {}
-        crate::huffman::HuffUpdate::Unchanged => panic!("expected a new Huffman table"),
+        _ => panic!("expected a new Huffman table"),
     }
     let zst = compress(&text, 1).unwrap();
     assert_eq!(decompress(&zst).unwrap(), text);

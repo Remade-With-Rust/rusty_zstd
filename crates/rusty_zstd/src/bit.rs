@@ -524,6 +524,7 @@ pub(crate) struct BitCStream {
 
 #[cfg(feature = "alloc")]
 impl BitCStream {
+    #[cfg(test)]
     pub(crate) fn new() -> Self {
         Self {
             buf: alloc::vec::Vec::new(),

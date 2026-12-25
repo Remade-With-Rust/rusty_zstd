@@ -199,7 +199,11 @@ pub(crate) fn dfast_finder_epilogue(
     // publishes are gate-harness diagnostics (`take_dfast_match_stats`,
     // `take_dfast_rep_blocks`) and shipped as EIGHT lock-prefixed RMWs plus a
     // SECOND O(nseq) walk per block. Sum once, publish under `profile` only.
-    let mb: u64 = seqs.iter().map(|q| q.matchlen as u64).sum();
+    let mb: u64 = if tables.frame_ends && !COUNT {
+        0
+    } else {
+        seqs.iter().map(|q| q.matchlen as u64).sum()
+    };
     {
         let now = if seqs.is_empty() {
             0.0
@@ -295,8 +299,14 @@ pub(crate) fn dfast_finder_prologue(
     // 0.994, L4 0.977, against controls on the untouched packed body of
     // 0.968..1.025. Turning it off on the PACKED body too was neutral there
     // (dickens 1.007, x-ray 1.006, xml 1.006 at L3), so that body keeps it.
+    //
+    // Nor on small tables: the look-ahead hides cache misses, and up to 2^14
+    // entries both tables sit in the L2 cache. Without it L3 took 2-3% fewer
+    // cycles on messages of 256 B to 16 KiB (2026-12-25, two runs, arms taking
+    // turns in one process). Issue order only, so the output is the same.
     let dpipe = dfast_pipe_enabled()
         && tables.pack_tags
+        && tables.hash_log > 14
         && (tables.dfast_probe == 0 || tables.dfast_spec_yield >= dfast_spec_min());
     let lt_on = long_tag_enabled() && (tables.pack_tags || !tables.ltags.is_empty());
     let gates = DfastGates {

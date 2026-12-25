@@ -784,13 +784,7 @@ struct FseCDelta {
 }
 
 #[cfg(feature = "alloc")]
-crate::scratch::scratch_slot!(SC_TABLE_SYMBOL: u16);
-#[cfg(feature = "alloc")]
-crate::scratch::scratch_slot!(SC_CUMUL: u16);
-#[cfg(feature = "alloc")]
 crate::scratch::pool_slot!(SC_NORM: i16);
-#[cfg(feature = "alloc")]
-crate::scratch::pool_slot!(SC_NCOUNT: u8);
 
 /// FSE encode table (`FSE_buildCTable_wksp`).
 #[cfg(feature = "alloc")]
@@ -838,7 +832,7 @@ mod ct_pool {
         v.resize(n, 0u16);
         v
     }
-    pub(super) fn take_delta(n: usize) -> Vec<FseCDelta> {
+    pub(super) fn take_delta(n: usize, fill: FseCDelta) -> Vec<FseCDelta> {
         let got = DELTA
             .try_with(|c| c.try_borrow_mut().ok().and_then(|mut p| p.pop()))
             .ok()
@@ -847,7 +841,7 @@ mod ct_pool {
         crate::scratch::note_pool(got.is_some());
         let mut v = got.unwrap_or_default();
         v.clear();
-        v.resize(n, FseCDelta { nb: 0, find: 0 });
+        v.resize(n, fill);
         v
     }
     pub(super) fn give_state(v: Vec<u16>) {
@@ -884,6 +878,155 @@ impl Drop for FseCTable {
     }
 }
 
+/// The build behind [`FseCTable::from_norm`], into buffers the caller owns:
+/// `state` is `1 << table_log` long, `delta` at least `norm.len()`. The scratch
+/// it clears is sized by the caller: `SLOTS >= 1 << table_log` and
+/// `SYMS >= norm.len() + 1`, or the build is refused.
+#[cfg(feature = "alloc")]
+fn fill_ctable<const SLOTS: usize, const SYMS: usize>(
+    norm: &[i16],
+    table_log: u8,
+    state_table: &mut [u16],
+    delta: &mut [FseCDelta],
+) -> Result<(), Error> {
+    if norm.is_empty() || norm.len() > 256 || !(5..=9).contains(&table_log) {
+        return Err(Error::Corruption);
+    }
+    let table_size = 1usize << table_log;
+    let max_sv = norm.len().saturating_sub(1);
+    // Scratch on the stack: 1 KiB, zeroed, where two thread-local leases
+    // cost more than the build of a small table.
+    let mut table_symbol = [0u8; SLOTS];
+    let mut cumul = [0u16; SYMS];
+    let (Some(table_symbol), Some(cumul)) = (
+        table_symbol.get_mut(..table_size),
+        cumul.get_mut(..max_sv + 2),
+    ) else {
+        return Err(Error::Corruption);
+    };
+    let mut high_threshold = table_size - 1;
+
+    cumul[0] = 0;
+    for u in 1..=max_sv + 1 {
+        // SAFETY: `u - 1` spans `0..=max_sv`, i.e. exactly `norm`'s range
+        // (non-empty, checked at entry); `cumul` is `max_sv + 2` long so
+        // both `u` and `u - 1` are in range; and `high_threshold` starts at
+        // `table_size - 1` and only saturating-decreases, so it indexes
+        // `table_symbol` (len `table_size`) in range.
+        debug_assert!(u - 1 < norm.len() && u < cumul.len() && high_threshold < table_symbol.len());
+        #[allow(unsafe_code)]
+        let nv = *unsafe { norm.get_unchecked(u - 1) };
+        #[allow(unsafe_code)]
+        let prev = *unsafe { cumul.get_unchecked(u - 1) };
+        if nv == -1 {
+            #[allow(unsafe_code)]
+            unsafe {
+                *cumul.get_unchecked_mut(u) = prev + 1;
+                *table_symbol.get_unchecked_mut(high_threshold) = (u - 1) as u8;
+            }
+            high_threshold = high_threshold.saturating_sub(1);
+        } else {
+            #[allow(unsafe_code)]
+            unsafe {
+                *cumul.get_unchecked_mut(u) = prev.wrapping_add(nv.max(0) as u16);
+            }
+        }
+    }
+    // `cumul` was built `max_sv + 2` long, so this is its last slot.
+    debug_assert!(max_sv + 1 < cumul.len());
+    #[allow(unsafe_code)]
+    unsafe {
+        *cumul.get_unchecked_mut(max_sv + 1) = (table_size + 1) as u16;
+    }
+
+    let mask = table_size - 1;
+    let step = (table_size >> 1) + (table_size >> 3) + 3;
+    let mut position = 0usize;
+    for (symbol, &freq) in norm.iter().enumerate() {
+        for _ in 0..freq.max(0) {
+            // `position` is always `& mask` with `mask == table_size - 1`
+            // and `table_size` a power of two, so it indexes
+            // `table_symbol` (len `table_size`) in range.
+            debug_assert!(position < table_symbol.len());
+            #[allow(unsafe_code)]
+            unsafe {
+                *table_symbol.get_unchecked_mut(position) = symbol as u8;
+            }
+            position = (position + step) & mask;
+            while position > high_threshold {
+                position = (position + step) & mask;
+            }
+        }
+    }
+
+    for (u, &s) in table_symbol.iter().enumerate() {
+        // SAFETY: every value in `table_symbol` is <= max_sv -- they are
+        // written as `(u - 1)` with `u - 1 <= max_sv`, as a `norm` index in
+        // the spread loop above, or left at the 0 default -- and `cumul` is
+        // built `max_sv + 2` long. LLVM cannot derive that, because `s` is a
+        // value READ OUT OF a Vec rather than a loop induction variable.
+        debug_assert!((s as usize) < cumul.len());
+        #[allow(unsafe_code)]
+        let cs = unsafe { cumul.get_unchecked_mut(s as usize) };
+        let idx = *cs as usize;
+        if idx >= state_table.len() {
+            return Err(Error::Corruption);
+        }
+        state_table[idx] = (table_size + u) as u16;
+        *cs = cs.wrapping_add(1);
+    }
+
+    if delta.len() <= max_sv {
+        return Err(Error::Corruption);
+    }
+    let mut total: u32 = 0;
+    for s in 0..=max_sv {
+        // SAFETY: `s <= max_sv` is `norm`'s range (non-empty, checked at
+        // entry) and `delta` is longer than `max_sv`, checked just above.
+        debug_assert!(s < norm.len() && s < delta.len());
+        #[allow(unsafe_code)]
+        let nv = *unsafe { norm.get_unchecked(s) };
+        // One bound reference for the whole arm, instead of re-proving `s`
+        // on each of the six writes below.
+        #[allow(unsafe_code)]
+        let d = unsafe { delta.get_unchecked_mut(s) };
+        match nv {
+            0 => {
+                d.nb = ((u32::from(table_log) + 1) << 16) - (1 << table_log);
+            }
+            -1 | 1 => {
+                d.nb = (u32::from(table_log) << 16) - (1 << table_log);
+                d.find = total as i32 - 1;
+                total += 1;
+            }
+            freq => {
+                let freq = freq as u32;
+                let hb = 31 - (freq - 1).leading_zeros();
+                let max_bits_out = u32::from(table_log) - hb;
+                let min_state_plus = freq << max_bits_out;
+                d.nb = (max_bits_out << 16).wrapping_sub(min_state_plus);
+                d.find = total as i32 - freq as i32;
+                total += freq;
+            }
+        }
+    }
+    // SEQ-1: the padding must read as ZERO-PROBABILITY, exactly like a
+    // `norm == 0` slot above -- NOT as the pool's `{0, 0}` fill. The table
+    // selector asks `can_encode_symbol` about every symbol in a block's
+    // histogram, and `{nb: 0}` answers yes: a Repeat table would then be
+    // accepted for a symbol past its alphabet. (Before the padding those
+    // slots did not exist and `delta.get` answered `None`, i.e. no.)
+    let absent = FseCDelta {
+        nb: ((u32::from(table_log) + 1) << 16) - (1 << table_log),
+        find: 0,
+    };
+    for d in delta.iter_mut().skip(max_sv + 1) {
+        *d = absent;
+    }
+
+    Ok(())
+}
+
 #[cfg(feature = "alloc")]
 impl FseCTable {
     /// OUTLINED. A 140-line table build that was `#[inline(always)]` at EIGHT
@@ -907,148 +1050,20 @@ impl FseCTable {
             return Err(Error::Corruption);
         }
         let table_size = 1usize << table_log;
-        let max_sv = norm.len().saturating_sub(1);
-        // ALLOC-1: both are pure scratch -- dropped when this function
-        // returns -- so they recycle per thread. Two allocations per candidate
-        // table build, x3 seq tables, per block. See `scratch.rs` for why a
-        // lease rather than a hand-written take/restore: the `?` exits below
-        // would leak the buffer.
-        let mut table_symbol = crate::scratch::lease(&SC_TABLE_SYMBOL);
-        table_symbol.resize(table_size, 0u16);
-        let mut cumul = crate::scratch::lease(&SC_CUMUL);
-        cumul.resize(max_sv + 2, 0u16);
-        let mut high_threshold = table_size - 1;
-
-        cumul[0] = 0;
-        for u in 1..=max_sv + 1 {
-            // SAFETY: `u - 1` spans `0..=max_sv`, i.e. exactly `norm`'s range
-            // (non-empty, checked at entry); `cumul` is `max_sv + 2` long so
-            // both `u` and `u - 1` are in range; and `high_threshold` starts at
-            // `table_size - 1` and only saturating-decreases, so it indexes
-            // `table_symbol` (len `table_size`) in range.
-            debug_assert!(
-                u - 1 < norm.len() && u < cumul.len() && high_threshold < table_symbol.len()
-            );
-            #[allow(unsafe_code)]
-            let nv = *unsafe { norm.get_unchecked(u - 1) };
-            #[allow(unsafe_code)]
-            let prev = *unsafe { cumul.get_unchecked(u - 1) };
-            if nv == -1 {
-                #[allow(unsafe_code)]
-                unsafe {
-                    *cumul.get_unchecked_mut(u) = prev + 1;
-                    *table_symbol.get_unchecked_mut(high_threshold) = (u - 1) as u16;
-                }
-                high_threshold = high_threshold.saturating_sub(1);
-            } else {
-                #[allow(unsafe_code)]
-                unsafe {
-                    *cumul.get_unchecked_mut(u) = prev.wrapping_add(nv.max(0) as u16);
-                }
-            }
-        }
-        // `cumul` was built `max_sv + 2` long, so this is its last slot.
-        debug_assert!(max_sv + 1 < cumul.len());
-        #[allow(unsafe_code)]
-        unsafe {
-            *cumul.get_unchecked_mut(max_sv + 1) = (table_size + 1) as u16;
-        }
-
-        let mask = table_size - 1;
-        let step = (table_size >> 1) + (table_size >> 3) + 3;
-        let mut position = 0usize;
-        for (symbol, &freq) in norm.iter().enumerate() {
-            for _ in 0..freq.max(0) {
-                // `position` is always `& mask` with `mask == table_size - 1`
-                // and `table_size` a power of two, so it indexes
-                // `table_symbol` (len `table_size`) in range.
-                debug_assert!(position < table_symbol.len());
-                #[allow(unsafe_code)]
-                unsafe {
-                    *table_symbol.get_unchecked_mut(position) = symbol as u16;
-                }
-                position = (position + step) & mask;
-                while position > high_threshold {
-                    position = (position + step) & mask;
-                }
-            }
-        }
-
         #[cfg(all(feature = "std", feature = "alloc"))]
         let mut state_table = ct_pool::take_state(table_size);
         #[cfg(not(all(feature = "std", feature = "alloc")))]
         let mut state_table = vec![0u16; table_size];
-        for (u, &s) in table_symbol.iter().enumerate() {
-            // SAFETY: every value in `table_symbol` is <= max_sv -- they are
-            // written as `(u - 1)` with `u - 1 <= max_sv`, as a `norm` index in
-            // the spread loop above, or left at the 0 default -- and `cumul` is
-            // built `max_sv + 2` long. LLVM cannot derive that, because `s` is a
-            // value READ OUT OF a Vec rather than a loop induction variable.
-            debug_assert!((s as usize) < cumul.len());
-            #[allow(unsafe_code)]
-            let cs = unsafe { cumul.get_unchecked_mut(s as usize) };
-            let idx = *cs as usize;
-            if idx >= state_table.len() {
-                return Err(Error::Corruption);
-            }
-            state_table[idx] = (table_size + u) as u16;
-            *cs = cs.wrapping_add(1);
-        }
-
         // SEQ-1: `delta` is never shorter than `SEQ_DELTA_LEN`, so the sequence
         // coder's hoisted view (`seq_enc`) can index it by a masked code with
-        // no bounds check. The slots past `max_sv` are filled below as ABSENT
+        // no bounds check. The slots past the alphabet are filled as ABSENT
         // symbols, which is what they are.
-        let delta_len = (max_sv + 1).max(SEQ_DELTA_LEN);
+        let delta_len = norm.len().max(SEQ_DELTA_LEN);
         #[cfg(all(feature = "std", feature = "alloc"))]
-        let mut delta = ct_pool::take_delta(delta_len);
+        let mut delta = ct_pool::take_delta(delta_len, FseCDelta { nb: 0, find: 0 });
         #[cfg(not(all(feature = "std", feature = "alloc")))]
         let mut delta = vec![FseCDelta { nb: 0, find: 0 }; delta_len];
-        let mut total: u32 = 0;
-        for s in 0..=max_sv {
-            // SAFETY: `s <= max_sv` is `norm`'s range (non-empty, checked at
-            // entry) and `delta` is built `max_sv + 1` long just above.
-            debug_assert!(s < norm.len() && s < delta.len());
-            #[allow(unsafe_code)]
-            let nv = *unsafe { norm.get_unchecked(s) };
-            // One bound reference for the whole arm, instead of re-proving `s`
-            // on each of the six writes below.
-            #[allow(unsafe_code)]
-            let d = unsafe { delta.get_unchecked_mut(s) };
-            match nv {
-                0 => {
-                    d.nb = ((u32::from(table_log) + 1) << 16) - (1 << table_log);
-                }
-                -1 | 1 => {
-                    d.nb = (u32::from(table_log) << 16) - (1 << table_log);
-                    d.find = total as i32 - 1;
-                    total += 1;
-                }
-                freq => {
-                    let freq = freq as u32;
-                    let hb = 31 - (freq - 1).leading_zeros();
-                    let max_bits_out = u32::from(table_log) - hb;
-                    let min_state_plus = freq << max_bits_out;
-                    d.nb = (max_bits_out << 16).wrapping_sub(min_state_plus);
-                    d.find = total as i32 - freq as i32;
-                    total += freq;
-                }
-            }
-        }
-        // SEQ-1: the padding must read as ZERO-PROBABILITY, exactly like a
-        // `norm == 0` slot above -- NOT as the pool's `{0, 0}` fill. The table
-        // selector asks `can_encode_symbol` about every symbol in a block's
-        // histogram, and `{nb: 0}` answers yes: a Repeat table would then be
-        // accepted for a symbol past its alphabet. (Before the padding those
-        // slots did not exist and `delta.get` answered `None`, i.e. no.)
-        let absent = FseCDelta {
-            nb: ((u32::from(table_log) + 1) << 16) - (1 << table_log),
-            find: 0,
-        };
-        for d in delta.iter_mut().skip(max_sv + 1) {
-            *d = absent;
-        }
-
+        fill_ctable::<512, 258>(norm, table_log, &mut state_table, &mut delta)?;
         Ok(Self {
             table_log,
             state_table,
@@ -1057,20 +1072,25 @@ impl FseCTable {
     }
 
     pub(crate) fn rle(symbol: u16) -> Self {
-        let n = SEQ_DELTA_LEN;
-        let mut delta = vec![
-            FseCDelta {
-                nb: u32::MAX,
-                find: 0
-            };
-            n
-        ];
-        if (symbol as usize) < n {
-            delta[symbol as usize] = FseCDelta { nb: 0, find: 0 };
+        // Pooled like every other table: `Drop` hands the buffers to the pool,
+        // so a fresh pair here was allocated for each one-symbol table.
+        let refuse = FseCDelta {
+            nb: u32::MAX,
+            find: 0,
+        };
+        #[cfg(feature = "std")]
+        let (state_table, mut delta) = (
+            ct_pool::take_state(2),
+            ct_pool::take_delta(SEQ_DELTA_LEN, refuse),
+        );
+        #[cfg(not(feature = "std"))]
+        let (state_table, mut delta) = (vec![0u16; 2], vec![refuse; SEQ_DELTA_LEN]);
+        if let Some(d) = delta.get_mut(symbol as usize) {
+            *d = FseCDelta { nb: 0, find: 0 };
         }
         Self {
             table_log: 0,
-            state_table: vec![0, 0],
+            state_table,
             delta,
         }
     }
@@ -1095,6 +1115,7 @@ impl FseCTable {
             .into()
     }
 
+    #[cfg(test)]
     #[inline(always)]
     pub(crate) fn encode(&self, state: &mut u32, bits: &mut crate::bit::BitCStream, symbol: usize) {
         let d = self.delta_at(symbol);
@@ -1109,6 +1130,7 @@ impl FseCTable {
             .into();
     }
 
+    #[cfg(test)]
     #[inline(always)]
     pub(crate) fn flush(&self, state: u32, bits: &mut crate::bit::BitCStream) {
         bits.add_bits(u64::from(state), u32::from(self.table_log));
@@ -1279,12 +1301,13 @@ pub(crate) fn optimal_table_log(max_log: u8, src_size: usize, max_symbol: usize)
 /// FSE_normalizeCount (primary path + simple fallback).
 #[cfg(feature = "alloc")]
 #[inline(always)]
-pub(crate) fn normalize_count(
+pub(crate) fn normalize_count_into(
     count: &[u32],
     table_log: u8,
     total: u32,
     use_low_prob: bool,
-) -> Result<Vec<i16>, Error> {
+    norm: &mut [i16],
+) -> Result<(), Error> {
     if total == 0 || !(5..=9).contains(&table_log) || count.is_empty() {
         return Err(Error::Corruption);
     }
@@ -1302,11 +1325,8 @@ pub(crate) fn normalize_count(
     let step = (1u64 << 62) / u64::from(total.max(1));
     let v_step = 1u64 << (scale.saturating_sub(20));
     let rtb: [u64; 8] = [0, 473195, 504333, 520860, 550000, 700000, 750000, 830000];
-    // ALLOC-14: `norm` escapes to `ncount_and_ctable`, which drops it after
-    // building the header and the ctable -- so it comes from a bounded pool and
-    // is given back at that death site, not here.
-    let mut norm = crate::scratch::pool_take(&SC_NORM);
-    norm.resize(max_sv + 1, 0i16);
+    let norm = norm.get_mut(..=max_sv).ok_or(Error::Corruption)?;
+    norm.fill(0);
     let mut still = 1i32 << table_log;
     let low_threshold = total >> table_log;
     let mut largest = 0usize;
@@ -1345,19 +1365,16 @@ pub(crate) fn normalize_count(
     }
     // SAFETY for the `largest` accesses here and below: `largest` starts at 0
     // and is only ever assigned `s` from the loop above, so `largest <= max_sv`,
-    // and both `norm` and `n2` are built `max_sv + 1` long. `count` is non-empty
+    // and `norm` is `max_sv + 1` long. `count` is non-empty
     // by the check at entry, so `max_sv + 1 >= 1` and index 0 is valid too.
     #[allow(unsafe_code)]
     let norm_largest = || *unsafe { norm.get_unchecked(largest) };
     debug_assert!(largest < norm.len());
     if still.abs() >= i32::from(norm_largest().unsigned_abs()) / 2 && still < 0 {
         // fallback: scale by table size
-        let mut n2 = crate::scratch::pool_take(&SC_NORM);
-        n2.resize(max_sv + 1, 0i16);
+        norm.fill(0);
         let mut dist = 0i32;
-        // Same bounded-by-construction zip as the main loop above: `n2` is
-        // resized to `count.len()`, so neither index needs a runtime check.
-        for (&c, w_out) in count.iter().zip(n2.iter_mut()) {
+        for (&c, w_out) in count.iter().zip(norm.iter_mut()) {
             if c == 0 {
                 continue;
             }
@@ -1366,20 +1383,16 @@ pub(crate) fn normalize_count(
             dist += i32::from(w);
         }
         let leftover = (1i32 << table_log) - dist;
-        debug_assert!(largest < n2.len());
+        debug_assert!(largest < norm.len());
         #[allow(unsafe_code)]
         unsafe {
-            let v = n2.get_unchecked_mut(largest);
+            let v = norm.get_unchecked_mut(largest);
             *v = (i32::from(*v) + leftover) as i16;
             if *v < 1 {
                 *v = 1;
             }
         }
-        // `norm` was taken from the pool at the top and this branch returns
-        // `n2` instead, so without this the buffer is DROPPED and the pool
-        // drains -- which is what held the hit rate at 78%.
-        crate::scratch::pool_give(&SC_NORM, norm);
-        return Ok(n2);
+        return Ok(());
     }
     #[allow(unsafe_code)]
     let nl = unsafe { norm.get_unchecked_mut(largest) };
@@ -1387,46 +1400,32 @@ pub(crate) fn normalize_count(
     if *nl < 1 {
         *nl = 1;
     }
+    Ok(())
+}
+
+/// [`normalize_count_into`] with a pooled result; `ncount_and_ctable`
+/// hands it back to the pool.
+#[cfg(feature = "alloc")]
+pub(crate) fn normalize_count(
+    count: &[u32],
+    table_log: u8,
+    total: u32,
+    use_low_prob: bool,
+) -> Result<Vec<i16>, Error> {
+    let mut norm = crate::scratch::pool_take(&SC_NORM);
+    norm.resize(count.len(), 0i16);
+    normalize_count_into(count, table_log, total, use_low_prob, &mut norm)?;
     Ok(norm)
 }
 
-/// FSE_writeNCount.
-#[cfg(feature = "alloc")]
-#[inline(always)]
-/// ALLOC-14: give an ncount header buffer back after it has been copied out.
-#[cfg(feature = "alloc")]
-pub(crate) fn give_ncount_buf(v: alloc::vec::Vec<u8>) {
-    crate::scratch::pool_give(&SC_NCOUNT, v);
-}
-
-/// Take an ncount-sized buffer from the pool.
-///
-/// Exposed so callers that build a one-byte RLE header by hand get a POOLED
-/// buffer instead of a fresh `vec![sym]`. The caller already returns these
-/// through `give_ncount_buf`, so the loop closes without any new plumbing.
-pub(crate) fn take_ncount_buf() -> alloc::vec::Vec<u8> {
-    crate::scratch::pool_take(&SC_NCOUNT)
-}
-
-/// Hand a `normalize_count` result back to the pool.
-///
-/// `ncount_and_ctable` already does this at its own death site; a caller that
-/// uses `normalize_count` DIRECTLY owns the buffer and must close the loop
-/// itself, or the pool drains and every later take allocates.
-pub(crate) fn give_norm_buf(v: alloc::vec::Vec<i16>) {
-    crate::scratch::pool_give(&SC_NORM, v);
-}
-
-pub(crate) fn write_ncount(norm: &[i16], table_log: u8) -> Result<Vec<u8>, Error> {
-    // ALLOC-4: `Vec::new()` grown by `push` reallocated on every doubling --
-    // 1, 2, 4, 8 ... which is why the attribution sampler kept landing in
-    // `flush`, the only function that pushes. The stream is at most two bytes
-    // per symbol plus a short header, so one sized allocation replaces
-    // log2(n) of them. Capacity cannot affect content: byte-identical.
-    // ALLOC-14: the ncount header is copied into `dst` by the sequence-section
-    // writer and dropped there; pooled, with the give-back at that copy.
-    let mut out = crate::scratch::pool_take(&SC_NCOUNT);
-    out.reserve(2 * norm.len() + 8);
+/// FSE_writeNCount into `out`; returns the header's length. `out` needs
+/// `2 * norm.len() + 8` bytes: a symbol adds at most 12 bits.
+pub(crate) fn write_ncount_into(
+    norm: &[i16],
+    table_log: u8,
+    out: &mut [u8],
+) -> Result<usize, Error> {
+    let mut pos = 0usize;
     let mut bit_stream: u32 = 0;
     let mut bit_count: i32 = 0;
     bit_stream |= u32::from(table_log.saturating_sub(5)) << bit_count;
@@ -1439,13 +1438,15 @@ pub(crate) fn write_ncount(norm: &[i16], table_log: u8) -> Result<Vec<u8>, Error
     let alphabet = norm.len();
     let mut previous0 = false;
 
-    fn flush(out: &mut Vec<u8>, bit_stream: &mut u32, bit_count: &mut i32) {
-        if *bit_count > 16 {
-            out.push(*bit_stream as u8);
-            out.push((*bit_stream >> 8) as u8);
-            *bit_stream >>= 16;
-            *bit_count -= 16;
-        }
+    /// The low 16 bits of `v` at `pos`.
+    #[inline(always)]
+    fn put16(out: &mut [u8], pos: &mut usize, v: u32) -> Result<(), Error> {
+        let Some(w) = out.get_mut(*pos..*pos + 2) else {
+            return Err(Error::Corruption);
+        };
+        w.copy_from_slice(&(v as u16).to_le_bytes());
+        *pos += 2;
+        Ok(())
     }
 
     while symbol < alphabet && remaining > 1 {
@@ -1461,8 +1462,7 @@ pub(crate) fn write_ncount(norm: &[i16], table_log: u8) -> Result<Vec<u8>, Error
             while symbol >= start_i + 24 {
                 start_i += 24;
                 bit_stream |= 0xFFFF << bit_count;
-                out.push(bit_stream as u8);
-                out.push((bit_stream >> 8) as u8);
+                put16(out, &mut pos, bit_stream)?;
                 bit_stream >>= 16;
             }
             while symbol >= start_i + 3 {
@@ -1472,7 +1472,11 @@ pub(crate) fn write_ncount(norm: &[i16], table_log: u8) -> Result<Vec<u8>, Error
             }
             bit_stream |= ((symbol - start_i) as u32) << bit_count;
             bit_count += 2;
-            flush(&mut out, &mut bit_stream, &mut bit_count);
+            if bit_count > 16 {
+                put16(out, &mut pos, bit_stream)?;
+                bit_stream >>= 16;
+                bit_count -= 16;
+            }
         }
         if symbol >= alphabet {
             break;
@@ -1498,42 +1502,38 @@ pub(crate) fn write_ncount(norm: &[i16], table_log: u8) -> Result<Vec<u8>, Error
             nb_bits -= 1;
             threshold >>= 1;
         }
-        flush(&mut out, &mut bit_stream, &mut bit_count);
+        if bit_count > 16 {
+            put16(out, &mut pos, bit_stream)?;
+            bit_stream >>= 16;
+            bit_count -= 16;
+        }
     }
     if remaining != 1 {
         return Err(Error::Corruption);
     }
-    out.push(bit_stream as u8);
-    out.push((bit_stream >> 8) as u8);
+    put16(out, &mut pos, bit_stream)?;
     let extra = ((bit_count + 7) / 8) as usize;
-    out.truncate(out.len().saturating_sub(2) + extra.max(1));
+    Ok(pos.saturating_sub(2) + extra.max(1))
+}
+
+/// [`write_ncount_into`] into a fresh `Vec`.
+#[cfg(feature = "alloc")]
+pub(crate) fn write_ncount(norm: &[i16], table_log: u8) -> Result<Vec<u8>, Error> {
+    let mut out = vec![0u8; 2 * norm.len() + 8];
+    let n = write_ncount_into(norm, table_log, &mut out)?;
+    out.truncate(n);
     Ok(out)
 }
 
 /// Two-state FSE compress of a byte slice (Huffman weights / generic).
 /// Matches libzstd `FSE_compress_usingCTable` on a 64-bit `BIT_CStream`.
-#[cfg(feature = "alloc")]
+/// Kept as the oracle for [`compress_weights`].
+#[cfg(test)]
 pub(crate) fn compress_using_ctable(src: &[u8], table: &FseCTable) -> Result<Vec<u8>, Error> {
-    // Its own BMI2 twin (the 621a140 pattern): this is the Huffman tree
-    // header's FSE bitstream, a variable-shift loop outside every other twin.
-    #[cfg(all(target_arch = "x86_64", feature = "std"))]
-    if crate::simd::has_bmi2() {
-        crate::kreach::hit(crate::kreach::K_FSE_CTABLE);
-        // SAFETY: runtime CPUID guard; identical body.
-        #[allow(unsafe_code)]
-        return unsafe { compress_using_ctable_bmi2(src, table) };
-    }
-    crate::kreach::miss(crate::kreach::K_FSE_CTABLE);
     compress_using_ctable_inner(src, table)
 }
 
-#[cfg(all(target_arch = "x86_64", feature = "std"))]
-#[target_feature(enable = "bmi2,lzcnt")]
-#[allow(unsafe_code)]
-unsafe fn compress_using_ctable_bmi2(src: &[u8], table: &FseCTable) -> Result<Vec<u8>, Error> {
-    compress_using_ctable_inner(src, table)
-}
-
+#[cfg(test)]
 #[inline(always)]
 fn compress_using_ctable_inner(src: &[u8], table: &FseCTable) -> Result<Vec<u8>, Error> {
     if src.len() <= 2 {
@@ -1589,6 +1589,135 @@ fn compress_using_ctable_inner(src: &[u8], table: &FseCTable) -> Result<Vec<u8>,
     Ok(bits.close())
 }
 
+/// Bytes [`compress_weights`] may touch: a header of at most
+/// `2 * 13 + 8` bytes, then 255 weights of at most 6 bits, two final states,
+/// the end mark, and one 8-byte store starting inside them.
+#[cfg(feature = "alloc")]
+pub(crate) const WEIGHTS_MAX: usize = 1 + 34 + 194 + 8;
+
+/// A Huffman tree's weights, FSE-coded: the NCount header and the two-state
+/// stream (`FSE_compress_usingCTable`), written to `out`. Returns their
+/// length. `count[w]` is how often weight `w` occurs.
+///
+/// The whole of it runs on the stack. It went through seven pooled or fresh
+/// buffers, which cost a 100-byte message more than the coding did.
+#[cfg(feature = "alloc")]
+pub(crate) fn compress_weights(src: &[u8], count: &[u32], out: &mut [u8]) -> Result<usize, Error> {
+    // Three variable shifts a weight: one instruction each with BMI2, three
+    // micro-ops without.
+    #[cfg(all(target_arch = "x86_64", feature = "std"))]
+    if crate::simd::has_bmi2() {
+        crate::kreach::hit(crate::kreach::K_FSE_CTABLE);
+        // SAFETY: runtime CPUID guard; identical body.
+        #[allow(unsafe_code)]
+        return unsafe { compress_weights_bmi2(src, count, out) };
+    }
+    crate::kreach::miss(crate::kreach::K_FSE_CTABLE);
+    compress_weights_body(src, count, out)
+}
+
+#[cfg(all(target_arch = "x86_64", feature = "std"))]
+#[target_feature(enable = "bmi2,lzcnt")]
+#[allow(unsafe_code)]
+unsafe fn compress_weights_bmi2(src: &[u8], count: &[u32], out: &mut [u8]) -> Result<usize, Error> {
+    compress_weights_body(src, count, out)
+}
+
+#[cfg(feature = "alloc")]
+#[inline(always)]
+fn compress_weights_body(src: &[u8], count: &[u32], out: &mut [u8]) -> Result<usize, Error> {
+    const SYMS: usize = 16;
+    if src.len() <= 2 || src.len() > 255 || count.len() > SYMS || count.is_empty() {
+        return Err(Error::Corruption);
+    }
+    let table_log = optimal_table_log(6, src.len(), count.len() - 1).min(6);
+    let mut norm = [0i16; SYMS];
+    let norm = norm.get_mut(..count.len()).ok_or(Error::Corruption)?;
+    normalize_count_into(count, table_log, src.len() as u32, false, norm)?;
+    let mut pos = write_ncount_into(norm, table_log, out)?;
+    let mut states = [0u16; 64];
+    let mut delta = [FseCDelta { nb: 0, find: 0 }; SYMS];
+    let states = states
+        .get_mut(..1usize << table_log)
+        .ok_or(Error::Corruption)?;
+    fill_ctable::<64, 18>(norm, table_log, states, &mut delta)?;
+
+    // Masks are the identity: a weight is below `SYMS`, and every state index
+    // of a weight the table has a probability for is below `states.len()`.
+    let mask = states.len() - 1;
+    let step = |state: u32, w: u8| -> (u32, u32) {
+        let d = delta[usize::from(w) & (SYMS - 1)];
+        let nb = state.wrapping_add(d.nb) >> 16;
+        let idx = (state.wrapping_shr(nb) as i32).wrapping_add(d.find) as usize;
+        (u32::from(states[idx & mask]), nb)
+    };
+    let init = |w: u8| -> u32 {
+        let d = delta[usize::from(w) & (SYMS - 1)];
+        let nb = d.nb.wrapping_add(1 << 15) >> 16;
+        let value = (nb << 16).wrapping_sub(d.nb);
+        let idx = (value.wrapping_shr(nb) as i32).wrapping_add(d.find) as usize;
+        u32::from(states[idx & mask])
+    };
+    let (mut acc, mut nbits) = (0u64, 0u32);
+    // At most 7 bits are left by a flush and 6 are added by a step, so one
+    // flush per pair of steps is more than enough.
+    macro_rules! flush {
+        () => {
+            out.get_mut(pos..pos + 8)
+                .ok_or(Error::Corruption)?
+                .copy_from_slice(&acc.to_le_bytes());
+            pos += (nbits >> 3) as usize;
+            acc >>= nbits & !7;
+            nbits &= 7;
+        };
+    }
+    macro_rules! put {
+        ($state:ident, $w:expr) => {
+            let (next, nb) = step($state, $w);
+            acc |= u64::from($state & ((1u32 << (nb & 31)) - 1)) << nbits;
+            nbits += nb;
+            $state = next;
+        };
+    }
+    // The last two weights only set the states. An odd count codes one more
+    // by itself, so that what is left goes in pairs, `s2` first.
+    let (rest, mut s1, mut s2);
+    if src.len() & 1 != 0 {
+        let Some((r, &[x, b, a])) = src.split_last_chunk::<3>() else {
+            return Err(Error::Corruption);
+        };
+        rest = r;
+        s1 = init(a);
+        s2 = init(b);
+        put!(s1, x);
+    } else {
+        let Some((r, &[b, a])) = src.split_last_chunk::<2>() else {
+            return Err(Error::Corruption);
+        };
+        rest = r;
+        s2 = init(a);
+        s1 = init(b);
+    }
+    for pair in rest.rchunks_exact(2) {
+        put!(s2, pair[1]);
+        put!(s1, pair[0]);
+        flush!();
+    }
+    for state in [s2, s1] {
+        acc |= u64::from(state & ((1u32 << table_log) - 1)) << nbits;
+        nbits += u32::from(table_log);
+    }
+    acc |= 1u64 << nbits;
+    nbits += 1;
+    flush!();
+    if nbits > 0 {
+        // `acc`'s low byte is already there: the 8-byte store wrote it.
+        pos += 1;
+    }
+    let _ = acc;
+    Ok(pos)
+}
+
 /// Build an NCount header + CTable from symbol counts (`max_log` 5..=9).
 #[cfg(feature = "alloc")]
 #[inline(always)]
@@ -1615,15 +1744,34 @@ pub(crate) fn ncount_and_ctable(
 
 /// SEQ-7: [`ncount_and_ctable`] WITHOUT the table -- the NCount header, the
 /// normalised counts it was written from, and their log. The caller prices
-/// the candidate with [`norm_bit_cost`] and builds the table only if it wins;
-/// the normalised counts go back through [`give_norm_buf`].
-#[cfg(feature = "alloc")]
+/// the candidate with [`norm_bit_cost`] and builds the table only if it wins.
+///
+/// Both go to the caller's buffers; returns `(symbols in norm, header length,
+/// log)`.
+#[cfg(test)]
 #[inline(always)]
 pub(crate) fn ncount_and_norm(
     count: &[u32],
     max_log: u8,
     use_low_prob: bool,
-) -> Result<(Vec<u8>, Vec<i16>, u8), Error> {
+    norm: &mut [i16],
+    hdr: &mut [u8],
+) -> Result<(usize, usize, u8), Error> {
+    let (n, table_log) = norm_and_log(count, max_log, use_low_prob, norm)?;
+    let norm = norm.get(..n).ok_or(Error::Corruption)?;
+    let len = write_ncount_into(norm, table_log, hdr)?;
+    Ok((n, len, table_log))
+}
+
+/// `ncount_and_norm` without the header: the normalised counts (`norm[..n]`)
+/// and the table log, as `(n, log)`. Enough to price a table.
+#[cfg(feature = "alloc")]
+pub(crate) fn norm_and_log(
+    count: &[u32],
+    max_log: u8,
+    use_low_prob: bool,
+    norm: &mut [i16],
+) -> Result<(usize, u8), Error> {
     let total: u32 = count.iter().sum();
     let max_sv = count
         .iter()
@@ -1633,9 +1781,9 @@ pub(crate) fn ncount_and_norm(
         return Err(Error::Corruption);
     }
     let table_log = optimal_table_log(max_log, total as usize, max_sv);
-    let norm = normalize_count(&count[..=max_sv], table_log, total, use_low_prob)?;
-    let header = write_ncount(&norm, table_log)?;
-    Ok((header, norm, table_log))
+    let norm = norm.get_mut(..=max_sv).ok_or(Error::Corruption)?;
+    normalize_count_into(&count[..=max_sv], table_log, total, use_low_prob, norm)?;
+    Ok((max_sv + 1, table_log))
 }
 
 /// SEQ-7: exactly `FseCTable::from_norm(norm, table_log)?.bit_cost(counts)`,
@@ -2447,6 +2595,66 @@ mod tests {
     /// holding a symbol the table gave no probability (both must say "cannot
     /// encode"). Every alphabet and log the sequence coder uses, with and
     /// without low-probability symbols.
+    /// `compress_weights` is the header and stream that the general writers
+    /// made for a tree's weights, byte for byte, and it decodes to them.
+    #[test]
+    fn compress_weights_matches_the_general_writers() {
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let (mut coded, mut refused) = (0u32, 0u32);
+        let rounds = if cfg!(miri) { 100 } else { 40_000 };
+        for round in 0..rounds {
+            let n = 3 + (next() % 253) as usize;
+            let kinds = 1 + next() % 12;
+            let skew = next() % 40;
+            let mut w: Vec<u8> = (0..n)
+                .map(|_| {
+                    if next() % 40 < skew {
+                        0
+                    } else {
+                        (next() % kinds) as u8
+                    }
+                })
+                .collect();
+            if round % 7 == 0 {
+                // All one weight but for a single other.
+                w.fill((kinds % 12) as u8);
+                w[(next() % n as u64) as usize] = (next() % 12) as u8;
+            }
+            let top = usize::from(*w.iter().max().unwrap());
+            let mut count = vec![0u32; top + 1];
+            for &v in &w {
+                count[usize::from(v)] += 1;
+            }
+            if count.contains(&(n as u32)) {
+                refused += 1;
+                continue; // one weight throughout: the caller refuses it
+            }
+            let log = optimal_table_log(6, n, top).min(6);
+            let norm = normalize_count(&count, log, n as u32, false).unwrap();
+            let mut want = write_ncount(&norm, log).unwrap();
+            let ct = FseCTable::from_norm(&norm, log).unwrap();
+            want.extend_from_slice(&compress_using_ctable(&w, &ct).unwrap());
+            // Whatever the buffer held before must not show.
+            let mut out = [0xA5u8; WEIGHTS_MAX - 1];
+            let len = compress_weights(&w, &count, &mut out).unwrap();
+            assert_eq!(&out[..len], &want[..], "round {round} n {n}");
+            let mut plain = [0x5Au8; WEIGHTS_MAX - 1];
+            assert_eq!(compress_weights_body(&w, &count, &mut plain).unwrap(), len);
+            assert_eq!(&plain[..len], &want[..], "baseline, round {round} n {n}");
+            let mut back = [0u8; 256];
+            let (m, _) = decompress_weights_into(&mut back, &out[..len], 255).unwrap();
+            assert_eq!(&back[..m], &w[..], "round {round} n {n}");
+            coded += 1;
+        }
+        assert!(coded > 0 && (cfg!(miri) || refused > 0));
+    }
+
     #[test]
     fn norm_bit_cost_matches_built_table() {
         let mut s = 0x9E37_79B9_7F4A_7C15u64;
@@ -2469,29 +2677,32 @@ mod tests {
                 count[sym] += 1 + ((next() % 4000) as u32 >> (next() as u32 % skew));
             }
             let use_low = round % 2 == 0;
-            let Ok((_hdr, norm, table_log)) = ncount_and_norm(&count, max_log, use_low) else {
+            let (mut norm, mut hdr) = ([0i16; 64], [0u8; 128]);
+            let Ok((n, _, table_log)) =
+                ncount_and_norm(&count, max_log, use_low, &mut norm, &mut hdr)
+            else {
                 continue; // a single live symbol: RLE, never priced
             };
-            let ct = FseCTable::from_norm(&norm, table_log).expect("table");
+            let norm = &norm[..n];
+            let ct = FseCTable::from_norm(norm, table_log).expect("table");
             assert_eq!(
-                norm_bit_cost(&norm, table_log, &count),
+                norm_bit_cost(norm, table_log, &count),
                 ct.bit_cost(&count),
                 "round {round} log {table_log}"
             );
             let mut plus = count.clone();
             let bump = plus.iter().position(|&c| c > 0).unwrap();
             plus[bump] += 1;
-            assert_eq!(norm_bit_cost(&norm, table_log, &plus), ct.bit_cost(&plus));
+            assert_eq!(norm_bit_cost(norm, table_log, &plus), ct.bit_cost(&plus));
             checked += 1;
             if let Some(absent) = count.iter().position(|&c| c == 0) {
                 let mut other = count.clone();
                 other[absent] = 3;
                 let want = ct.bit_cost(&other);
                 assert_eq!(want, u64::MAX / 4);
-                assert_eq!(norm_bit_cost(&norm, table_log, &other), want);
+                assert_eq!(norm_bit_cost(norm, table_log, &other), want);
                 refused += 1;
             }
-            give_norm_buf(norm);
         }
         assert!(checked > 3000 && refused > 1000, "{checked} {refused}");
     }

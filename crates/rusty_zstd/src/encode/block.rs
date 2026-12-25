@@ -223,7 +223,12 @@ pub(crate) fn encode_block_inner(
         }
         return Ok(());
     }
-    let match_b: usize = seqs.iter().map(|s| s.matchlen as usize).sum();
+    // Read by the skip below, when it is on, and by the profiler.
+    let match_b: usize = if cfg!(feature = "profile") || incomp_skip_on(params) {
+        seqs.iter().map(|s| s.matchlen as usize).sum()
+    } else {
+        0
+    };
     let lit_b = literals.len();
     let mg = min_gain(block.len(), params.strategy);
     let peak = huffman::lit_sample_peak(if seqs.is_empty() { block } else { &literals });
@@ -259,7 +264,11 @@ pub(crate) fn encode_block_inner(
     let saved_reps = *reps;
     #[cfg(feature = "profile")]
     ENT_SAVE[0].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    let saved_ent = entropy.clone();
+    entropy.ends = last;
+    // Nothing reads the state after the frame's last block, so there is nothing
+    // to go back to: with a dictionary the snapshot is eight atomic operations
+    // on counters every thread using that dictionary shares.
+    let saved_ent = (!last).then(|| entropy.clone());
     crate::prof::note_scratch(1);
     // GATE 6 @ L3 -- reuse the payload buffer across blocks.
     //
@@ -345,7 +354,9 @@ pub(crate) fn encode_block_inner(
         *reps = saved_reps;
         #[cfg(feature = "profile")]
         ENT_SAVE[1].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        *entropy = saved_ent;
+        if let Some(saved) = saved_ent {
+            *entropy = saved;
+        }
         note_raw_outcome(tables, true);
         crate::prof::note_raw_block();
         tap_block(
@@ -785,28 +796,28 @@ pub(crate) fn write_frame_header(
     // Single_Segment window is Frame_Content_Size. Dict/prefix offsets can exceed
     // FCS, so never SS when external history is attached.
     let single = known && size <= window && !ext_hist;
-    let (fcs_flag, fcs_bytes) = if !known {
-        (0u8, Vec::new())
-    } else if single && size < 256 {
-        (0, vec![size as u8])
+    // The value each field holds, little-endian, and its length in bytes.
+    let (fcs_flag, fcs, fcs_len) = if !known {
+        (0u8, 0u64, 0usize)
+    } else if size < 256 {
+        if single {
+            (0, size, 1)
+        } else {
+            (2, size, 4)
+        }
     } else if size < 256 + 65536 {
-        let v = (size as u16).wrapping_sub(256);
-        (1, v.to_le_bytes().to_vec())
+        (1, size - 256, 2)
     } else if size < 1 << 32 {
-        (2, (size as u32).to_le_bytes().to_vec())
+        (2, size, 4)
     } else {
-        (3, size.to_le_bytes().to_vec())
+        (3, size, 8)
     };
-    let (fcs_flag, fcs_bytes) = if known && !single && size < 256 {
-        (2u8, (size as u32).to_le_bytes().to_vec())
-    } else {
-        (fcs_flag, fcs_bytes)
-    };
-    let (dict_flag, dict_bytes): (u8, Vec<u8>) = match dict_id.filter(|&id| id != 0) {
-        None => (0, Vec::new()),
-        Some(id) if id < 256 => (1, vec![id as u8]),
-        Some(id) if id < 65536 => (2, (id as u16).to_le_bytes().to_vec()),
-        Some(id) => (3, id.to_le_bytes().to_vec()),
+    let id = dict_id.unwrap_or(0);
+    let (dict_flag, dict_len) = match id {
+        0 => (0u8, 0usize),
+        1..=0xFF => (1, 1),
+        0x100..=0xFFFF => (2, 2),
+        _ => (3, 4),
     };
     let mut desc = fcs_flag << 6;
     if single {
@@ -821,8 +832,8 @@ pub(crate) fn write_frame_header(
         let exp = window_log.saturating_sub(10).min(31);
         out.push((exp << 3) as u8);
     }
-    out.extend_from_slice(&dict_bytes);
-    out.extend_from_slice(&fcs_bytes);
+    out.extend_from_slice(&id.to_le_bytes()[..dict_len]);
+    out.extend_from_slice(&fcs.to_le_bytes()[..fcs_len]);
 }
 
 /// Returns whether the section REUSED the previous Huffman table. A reused
@@ -870,7 +881,7 @@ pub(crate) fn write_literals(
     // instructions across 1,661 of body, and this baseline function contains
     // **zero** `%cl` shifts -- there was nothing on either side for the twin
     // to improve. The builders it names are separate symbols now (`from_norm`
-    // 4 `%cl` shifts, `write_ncount` 5), and buying those 9 shift encodings
+    // 4 `%cl` shifts, `write_ncount` 5, as counted then), and buying those 9 shift encodings
     // back would cost ~960 instructions of twin -- the trade this file has
     // rejected everywhere else.
     //
@@ -896,11 +907,12 @@ pub(crate) fn write_literals_inner(
     // the pool hand-back for the Huffman arm moved inside with the copy that
     // still has to happen there. ALLOC-13's loop is still closed -- see the
     // `sec_pool_give` at the end of `encode_literals_section_into`.
-    let upd = huffman::encode_literals_section_into(dst, lits, entropy.huff.as_deref())?;
+    let upd =
+        huffman::encode_literals_section_into(dst, lits, entropy.huff.as_deref(), !entropy.ends)?;
     let reused = matches!(upd, HuffUpdate::Unchanged);
     match upd {
-        HuffUpdate::New(ct) => entropy.huff = Some(alloc::sync::Arc::new(ct)),
-        HuffUpdate::Unchanged => {}
+        HuffUpdate::New(ct) => entropy.huff = Some(ct),
+        HuffUpdate::Dropped | HuffUpdate::Unchanged => {}
     }
     Ok(reused)
 }
@@ -938,7 +950,7 @@ pub(crate) fn write_sequences(
     // The line this round has drawn, in instructions per ISA op converted:
     //   RETIRED  chain 152, greedy 123, lazy 111, bt-rt 97, dfast 72, this 56
     //   KEPT     find_fast_impl 44, decode_sequences_avx2 37,
-    //            emit_fast_seq 32, compress_using_ctable 26, decode_4x 20
+    //            emit_fast_seq 32, compress_weights 26, decode_4x 20
     // The kept twins are the dense ones on the per-position and per-literal-byte
     // paths, which is where an ISA fold can actually pay for its I-cache.
     write_sequences_inner(dst, seqs, reps, entropy, strategy, tables)
@@ -1080,6 +1092,8 @@ pub(crate) fn write_sequences_inner(
     // its cost is the CALLING CONVENTION. When the interface is a handful of
     // scalars, as in `build_coded_pass`, the trade is free; when it is six
     // owned heap values, it is not. Price the return, not just the body.
+    // (Measured when the headers were `Vec`s; they are stack buffers now, which
+    // makes the returned tuple larger, not smaller.)
     let (ll_mode, ll_t, ll_hdr, of_mode, of_t, of_hdr, ml_mode, ml_t, ml_hdr) = {
         let _t = crate::prof::scope(crate::prof::Stage::EncodeTableSelect);
         let (ll_mode, ll_t, ll_hdr) = select_seq_table(
@@ -1128,11 +1142,6 @@ pub(crate) fn write_sequences_inner(
     dst.extend_from_slice(&ll_hdr);
     dst.extend_from_slice(&of_hdr);
     dst.extend_from_slice(&ml_hdr);
-    // ALLOC-14: the three ncount headers die here -- copied into `dst` and
-    // dropped. Close the loop, or the pool starves exactly as ALLOC-13's did.
-    fse::give_ncount_buf(ll_hdr);
-    fse::give_ncount_buf(of_hdr);
-    fse::give_ncount_buf(ml_hdr);
 
     let _fs = crate::prof::scope(crate::prof::Stage::EncodeFseSeq);
     let need = seq_stream_bound(&ll_count, &of_count, &ml_count, &ll_t, &of_t, &ml_t);
@@ -1148,6 +1157,9 @@ pub(crate) fn write_sequences_inner(
     dst.extend_from_slice(bits.get(..n).ok_or(Error::Corruption)?);
     tables.bits_scratch = bits;
     tables.coded_scratch = coded;
+    if entropy.ends {
+        return Ok(());
+    }
     // ALLOC-5 (N11): write back ONLY a table that is actually new.
     //
     // `prev` for each of the three is `entropy.<x>.as_ref()`, so on Repeat mode
@@ -1410,55 +1422,47 @@ pub(crate) fn encode_seq_bits(
     Ok(w.pos)
 }
 
-/// libzstd `ZSTD_buildCTable`: last sequence is `FSE_initCState2` only.
-#[inline(always)]
-pub(crate) fn ncount_seq_table(
-    counts: &[u32],
-    last_sym: usize,
-    max_log: u8,
-    use_low_prob: bool,
-) -> Result<(Vec<u8>, FseCTable), Error> {
-    let (hdr, norm, table_log) = ncount_seq_norm(counts, last_sym, max_log, use_low_prob)?;
-    let ct = FseCTable::from_norm(&norm, table_log)?;
-    fse::give_norm_buf(norm);
-    Ok((hdr, ct))
-}
+/// A sequence table's NCount header: at most `2 * 53 + 8` bytes.
+pub(crate) type SeqHdr = crate::scratch::StackBuf<128>;
 
-/// SEQ-7: `ncount_seq_table` up to, but not including, the table build -- the
-/// NCount header, the normalised counts and their log. See `select_seq_table`.
+/// SEQ-7: the Compressed candidate up to, but not including, the table build
+/// -- its NCount header, normalised counts (`norm[..n]`) and log, as
+/// `(hdr, n, log)`. See `select_seq_table`.
+///
+/// `None` when the table's bits alone reach `limit`: the header only adds to
+/// them, so the candidate has lost and its header is never written.
 #[inline(always)]
 pub(crate) fn ncount_seq_norm(
     counts: &[u32],
     last_sym: usize,
     max_log: u8,
     use_low_prob: bool,
-) -> Result<(Vec<u8>, Vec<i16>, u8), Error> {
+    norm: &mut [i16; 64],
+    limit: u64,
+) -> Result<Option<(SeqHdr, usize, u8, u64)>, Error> {
     // libzstd ZSTD_buildCTable: last sequence is FSE_initCState2 only, so drop
     // it from the normalized counts when it still leaves a usable distribution.
-    //
-    // This was `counts.to_vec()` -- a fresh heap allocation per call, to copy a
-    // histogram and decrement ONE entry. It ran three times per block (ll/of/ml)
-    // and the allocation-site census put `select_seq_table` at HALF of all
-    // encoder allocations because of it. The sequence tables' symbol counts are
-    // fixed by the format (LL 36, OF 32, ML 53), so the copy fits on the stack
-    // and the allocation disappears entirely.
-    const MAX_SEQ_SYMS: usize = 64;
-    let n = counts.len();
-    if n <= MAX_SEQ_SYMS {
-        let mut buf = [0u32; MAX_SEQ_SYMS];
-        buf[..n].copy_from_slice(counts);
-        if last_sym < n && buf[last_sym] > 1 {
-            buf[last_sym] -= 1;
+    // The alphabets are fixed by the format (LL 36, OF 32, ML 53), so the copy
+    // fits on the stack.
+    let mut buf = [0u32; 64];
+    let buf = buf.get_mut(..counts.len()).ok_or(Error::Corruption)?;
+    buf.copy_from_slice(counts);
+    if let Some(c) = buf.get_mut(last_sym) {
+        if *c > 1 {
+            *c -= 1;
         }
-        return fse::ncount_and_norm(&buf[..n], max_log, use_low_prob);
     }
-    // Not reachable for the three sequence tables; kept so a future caller with
-    // a wider alphabet cannot silently truncate.
-    let mut buf = counts.to_vec();
-    if last_sym < buf.len() && buf[last_sym] > 1 {
-        buf[last_sym] -= 1;
+    let (n, log) = fse::norm_and_log(buf, max_log, use_low_prob, norm)?;
+    let norm = norm.get(..n).ok_or(Error::Corruption)?;
+    let bits = fse::norm_bit_cost(norm, log, counts);
+    // Every header is at least one byte.
+    if bits + 8 >= limit {
+        return Ok(None);
     }
-    fse::ncount_and_norm(&buf, max_log, use_low_prob)
+    let mut hdr = SeqHdr::default();
+    hdr.n = fse::write_ncount_into(norm, log, &mut hdr.b)?;
+    let cost = bits + (hdr.n as u64) * 8;
+    Ok(Some((hdr, n, log, cost)))
 }
 
 /// ALLOC-5 (N11): a seq table that may be BORROWED.
@@ -1512,17 +1516,15 @@ pub(crate) fn select_seq_table<'a>(
     use_low_prob: bool,
     force_compressed: bool,
     last_sym: usize,
-) -> Result<(u8, SeqTable<'a>, Vec<u8>), Error> {
+) -> Result<(u8, SeqTable<'a>, SeqHdr), Error> {
     let total: u32 = counts.iter().sum();
     let most = counts.iter().copied().max().unwrap_or(0);
     // libzstd ZSTD_selectEncodingType: a single symbol is always RLE.
     if total > 0 && most == total {
         let sym = counts.iter().position(|&c| c == total).unwrap_or(0) as u8;
-        // Pooled, not `vec![sym]`: that was a fresh heap allocation for ONE
-        // byte, and the caller already returns this buffer through
-        // `give_ncount_buf`, so the loop closes with no new plumbing.
-        let mut hdr = fse::take_ncount_buf();
-        hdr.push(sym);
+        let mut hdr = SeqHdr::default();
+        hdr.b[0] = sym;
+        hdr.n = 1;
         return Ok((1, SeqTable::Own(FseCTable::rle(u16::from(sym))), hdr));
     }
 
@@ -1545,9 +1547,19 @@ pub(crate) fn select_seq_table<'a>(
             &basic_owned
         }
     };
+    // Too few symbols for a table of their own and no earlier one to repeat:
+    // Predefined is all that is left, whatever it costs.
+    let floor = 8;
+    if prev.is_none() && !force_compressed && total < floor {
+        let table = match cached {
+            Some(t) => SeqTable::Static(t),
+            None => SeqTable::Own(basic.clone()),
+        };
+        return Ok((0, table, SeqHdr::default()));
+    }
     let mut best_mode = 0u8;
     let mut best_table: Option<SeqTable<'a>> = None;
-    let mut best_hdr = Vec::new();
+    let mut best_hdr = SeqHdr::default();
     let mut best_cost = basic.bit_cost(counts);
 
     if let Some(p) = prev {
@@ -1556,7 +1568,6 @@ pub(crate) fn select_seq_table<'a>(
             best_mode = 3;
             // ALLOC-5: borrow the caller's table instead of cloning it.
             best_table = Some(SeqTable::Ref(p));
-            best_hdr = Vec::new();
             best_cost = c;
         }
     }
@@ -1571,36 +1582,39 @@ pub(crate) fn select_seq_table<'a>(
         // the normalised counts (`fse::norm_bit_cost` is `bit_cost` read off
         // them, and a test holds the two equal), so the build now happens for
         // the winner alone. The decision and its inputs are unchanged.
-        if let Ok((hdr, norm, table_log)) = ncount_seq_norm(counts, last_sym, max_log, use_low_prob)
+        let mut norm = [0i16; 64];
+        let limit = if force_compressed {
+            u64::MAX
+        } else {
+            best_cost
+        };
+        if let Ok(Some((hdr, n, table_log, c))) =
+            ncount_seq_norm(counts, last_sym, max_log, use_low_prob, &mut norm, limit)
         {
-            let c = fse::norm_bit_cost(&norm, table_log, counts) + (hdr.len() as u64) * 8;
+            let norm = &norm[..n];
             // A candidate whose build fails was never a candidate -- the same
             // outcome as when the build came first.
             let built = if c < best_cost || force_compressed {
-                FseCTable::from_norm(&norm, table_log).ok()
+                FseCTable::from_norm(norm, table_log).ok()
             } else {
                 None
             };
-            fse::give_norm_buf(norm);
             if let Some(ct) = built {
                 best_mode = 2;
                 best_table = Some(SeqTable::Own(ct));
                 best_hdr = hdr;
                 best_cost = c;
-            } else {
-                // ALLOC-16: the LOSING candidate's ncount header dies right
-                // here. Without this it never reached the pool and
-                // `write_ncount` stayed the top site after ALLOC-14.
-                fse::give_ncount_buf(hdr);
             }
         }
     }
 
     if force_compressed && best_mode == 0 {
-        if let Ok((hdr, ct)) = ncount_seq_table(counts, last_sym, max_log, use_low_prob) {
-            return Ok((2, SeqTable::Own(ct), hdr));
-        }
-        return Err(Error::Corruption);
+        let mut norm = [0i16; 64];
+        let (hdr, n, log, _) =
+            ncount_seq_norm(counts, last_sym, max_log, use_low_prob, &mut norm, u64::MAX)?
+                .ok_or(Error::Corruption)?;
+        let ct = FseCTable::from_norm(&norm[..n], log)?;
+        return Ok((2, SeqTable::Own(ct), hdr));
     }
     let _ = best_cost;
     // ALLOC-5, CORRECTED: the Predefined fallback must stay OWNED.

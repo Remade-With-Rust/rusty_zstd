@@ -2237,15 +2237,17 @@ pub(crate) fn fast_pipe_epilogue(
     // it never refreshed `tag_yield` at all and the old global counters just
     // accumulated across blocks.
     tables.tag_yield = cand_yield(cand);
-    let (ls, lm) = lit_shares(seqs);
-    tables.lit_short_share = ls;
-    tables.lit_mid_share = lm;
     tables.last_nseq = seqs.len();
+    if !tables.frame_ends {
+        let (ls, lm) = lit_shares(seqs);
+        tables.lit_short_share = ls;
+        tables.lit_mid_share = lm;
+    }
     // DEFECT FIX: the main tail's `rep_len_ratio` update is BELOW this
     // return, so every pipelined block left Gate 2's second dispatch
     // variable pinned at its 1.0 initial value -- and the gate is `>= 1.0`.
     // See `replen_pipe_fixed`.
-    if rep && replen_pipe_fixed() && rep_hits > 0 && !seqs.is_empty() {
+    if !tables.frame_ends && rep && replen_pipe_fixed() && rep_hits > 0 && !seqs.is_empty() {
         let all_bytes: u64 = seqs.iter().map(|q| q.matchlen as u64).sum();
         // THREE divisions collapsed to ONE. `rl / al` expands to
         // `(rep_bytes/rep_hits) / (all_bytes/seqs.len())`, which is
@@ -2328,7 +2330,7 @@ pub(crate) fn fast_finder_epilogue(
         ALL_MATCH_BYTES.fetch_add(mb, Relaxed);
         ALL_SEQS.fetch_add(seqs.len() as u64, Relaxed);
     }
-    if rep && rep_hits > 0 && !seqs.is_empty() {
+    if !tables.frame_ends && rep && rep_hits > 0 && !seqs.is_empty() {
         let all_bytes: u64 = seqs.iter().map(|q| q.matchlen as u64).sum();
         // Same three-into-one as the pipelined arm above.
         let num = rep_bytes as f32 * seqs.len() as f32;
@@ -2340,9 +2342,11 @@ pub(crate) fn fast_finder_epilogue(
     // GATE 7: feed this block's measured reject share to the next block's gate.
     tables.tag_yield = cand_yield(cand);
     // GATE 13: and this block's share of literal runs the fixed-width copy can catch.
-    let (ls, lm) = lit_shares(seqs);
-    tables.lit_short_share = ls;
-    tables.lit_mid_share = lm;
+    if !tables.frame_ends {
+        let (ls, lm) = lit_shares(seqs);
+        tables.lit_short_share = ls;
+        tables.lit_mid_share = lm;
+    }
     // feed this block's pair coverage to the next block's gate
     // Attribute only when the search actually RAN -- a rejected block measures
     // nothing, and zeroing it there is what would latch the gate shut.

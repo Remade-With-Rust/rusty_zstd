@@ -43,7 +43,7 @@ pub const K_COUNT_EQ_WIDE: usize = 0;
 pub const K_FIND_FAST: usize = 1;
 /// `emit_fast_seq` -- BMI2 twin vs baseline, once per emitted sequence.
 pub const K_EMIT_FAST_SEQ: usize = 2;
-/// `fse::compress_using_ctable` -- BMI2 twin vs baseline.
+/// `fse::compress_weights` -- BMI2 twin vs baseline.
 pub const K_FSE_CTABLE: usize = 3;
 /// `fse::weights_into` -- BMI2 twin vs baseline.
 pub const K_FSE_WEIGHTS: usize = 4;
@@ -70,7 +70,7 @@ pub const SLOT_NAMES: [(&str, &str); N_SLOTS] = [
     ("count_eq_len wide", "enc"),
     ("find_fast_impl", "enc"),
     ("emit_fast_seq", "enc"),
-    ("fse compress_ctable", "enc"),
+    ("fse compress_weights", "enc"),
     ("fse weights_into", "enc"),
     ("huffman encode_stream", "enc"),
     ("decode_sequences", "dec"),

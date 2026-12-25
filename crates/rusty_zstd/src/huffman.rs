@@ -1681,31 +1681,6 @@ mod huff_pool {
     thread_local! {
         static X1: RefCell<Vec<Vec<u16>>> = const { RefCell::new(Vec::new()) };
         static X2: RefCell<Vec<Vec<u32>>> = const { RefCell::new(Vec::new()) };
-        static W: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
-    }
-    /// ALLOC-17: `HuffCTable`'s third owned buffer, `weights_wo_last`. Built by
-    /// `ctable_from_nbits` and MOVED into the table by `finish_ctable`, so it
-    /// escapes its constructor -- same shape as the two above, same cure.
-    pub(super) fn take_w() -> Vec<u8> {
-        let mut v = W
-            .try_with(|c| c.try_borrow_mut().ok().and_then(|mut p| p.pop()))
-            .ok()
-            .flatten()
-            .unwrap_or_default();
-        v.clear();
-        v
-    }
-    pub(super) fn give_w(v: Vec<u8>) {
-        if v.capacity() == 0 {
-            return;
-        }
-        let _ = W.try_with(|c| {
-            if let Ok(mut p) = c.try_borrow_mut() {
-                if p.len() < CAP {
-                    p.push(v)
-                }
-            }
-        });
     }
     pub(super) fn take() -> (Vec<u16>, Vec<u32>) {
         let a = X1
@@ -1742,15 +1717,13 @@ mod huff_pool {
     }
 }
 
-#[cfg(all(feature = "std", feature = "alloc"))]
+#[cfg(all(test, feature = "std", feature = "alloc"))]
 impl Drop for HuffCTable {
     fn drop(&mut self) {
-        #[cfg(test)]
         huff_pool::give(
             core::mem::take(&mut self.table.table),
             core::mem::take(&mut self.table.table_x2),
         );
-        huff_pool::give_w(core::mem::take(&mut self.weights_wo_last));
     }
 }
 
@@ -1758,28 +1731,30 @@ impl Drop for HuffCTable {
 #[cfg(feature = "alloc")]
 #[derive(Clone, Debug)]
 pub(crate) struct HuffCTable {
-    /// Per-symbol: low 16 = code, bits 16..24 = nbits (0 = missing).
-    entry: [u32; 256],
-    /// The same codes as C's `HUF_CElt`: the code LEFT-aligned in the top
+    /// The codes, as C's `HUF_CElt`: the code LEFT-aligned in the top
     /// `nbits` bits, `nbits` itself in the low byte, 0 = missing. One load
     /// feeds all three operations of a symbol -- see `emit_celt`.
     celt: [u64; 256],
     /// Decode twin kept as the test oracle (`ct.table.decode_stream`). Test
     /// builds only: a shipping build derives the codes without it (P7, see
-    /// `canonical_codes`), so nothing there would read it.
+    /// `canonical_celt`), so nothing there would read it.
     #[cfg(test)]
     table: HuffmanTable,
-    weights_wo_last: Vec<u8>,
+    /// The weights of every symbol but the last one present, as a tree
+    /// description states them: `weights[..n_weights]`, zero after that.
+    weights: [u8; 256],
+    n_weights: u8,
     /// Longest code in this table (`tableLog`); picks `emit_celt`'s unroll.
     max_nbits: u8,
 }
 
 #[cfg(feature = "alloc")]
 #[derive(Clone, Debug)]
-#[allow(clippy::large_enum_variant)]
 pub(crate) enum HuffUpdate {
     Unchanged,
-    New(HuffCTable),
+    /// A new table was written, and the caller asked not to be given it.
+    Dropped,
+    New(alloc::sync::Arc<HuffCTable>),
 }
 
 #[cfg(feature = "alloc")]
@@ -1802,6 +1777,20 @@ pub fn take_e11_walked() -> (u64, u64) {
 }
 
 impl HuffCTable {
+    /// The bits of `symbol`'s code (0 = missing).
+    #[inline(always)]
+    fn nbits(&self, symbol: u8) -> u32 {
+        (self.celt[usize::from(symbol)] & 0xFF) as u32
+    }
+
+    /// Every present symbol's weight but the last one's.
+    #[inline(always)]
+    fn weights(&self) -> &[u8] {
+        self.weights
+            .get(..usize::from(self.n_weights))
+            .unwrap_or(&[])
+    }
+
     /// ALLOC-2: `encode_stream` with a recycled output buffer. Mirrors the
     /// arm dispatch below exactly -- same arms, same order, same bytes.
     fn encode_stream_into(&self, src: &[u8], buf: Vec<u8>) -> Result<Vec<u8>, Error> {
@@ -1902,8 +1891,8 @@ impl HuffCTable {
     /// instructions, it needs fewer passes.
     #[inline]
     fn covers_freq(&self, freq: &[u32; 256]) -> bool {
-        for (s, &c) in freq.iter().enumerate() {
-            if c != 0 && self.entry[s] >> 16 == 0 {
+        for (&e, &c) in self.celt.iter().zip(freq) {
+            if c != 0 && e == 0 {
                 return false;
             }
         }
@@ -1915,7 +1904,7 @@ impl HuffCTable {
     #[cfg(test)]
     fn covers(&self, src: &[u8]) -> bool {
         for &b in src {
-            if self.entry[b as usize] >> 16 == 0 {
+            if self.nbits(b) == 0 {
                 return false;
             }
         }
@@ -1954,12 +1943,11 @@ impl HuffCTable {
         }
         let mut bits = crate::bit::BitCStream::from_vec(buf, src.len() + 8);
         for &b in src.iter().rev() {
-            let e = self.entry[b as usize];
-            let nb = e >> 16;
+            let nb = self.nbits(b);
             if nb == 0 {
                 return Err(Error::Corruption);
             }
-            bits.add_bits(u64::from(e & 0xFFFF), nb);
+            bits.add_bits(self.celt[usize::from(b)] >> (64 - nb), nb);
         }
         Ok(bits.close())
     }
@@ -2194,7 +2182,11 @@ impl HuffCTable {
 // (baseline / bmi2 / avx2). Same finding as `select_seq_table`, which
 // shrank `write_sequences` from 12,413 to 2,216 instructions.
 #[inline(never)]
-fn huffman_nbits(freq: &[u32; 256]) -> Result<[u8; 256], Error> {
+///
+/// Also returns the bits the whole input takes in this code: every symbol
+/// costs one bit per internal node above it, so that is the sum of the
+/// internal nodes' weights, which the merge has in hand.
+fn huffman_nbits(freq: &[u32; 256]) -> Result<([u8; 256], u64), Error> {
     // P9: the lengths of the same code the two-queue merge built (N13), found
     // in one array instead of a node arena and a walk of it. Same lengths, so
     // the same bitstream; `huffman_nbits_tree` in the tests is the old builder,
@@ -2227,7 +2219,7 @@ fn huffman_nbits(freq: &[u32; 256]) -> Result<[u8; 256], Error> {
     if n == 2 {
         nbits[(key[0] & 0xFF) as usize] = 1;
         nbits[(key[1] & 0xFF) as usize] = 1;
-        return Ok(nbits);
+        return Ok((nbits, (key[0] >> 8) + (key[1] >> 8)));
     }
     #[cfg(feature = "profile")]
     {
@@ -2261,6 +2253,7 @@ fn huffman_nbits(freq: &[u32; 256]) -> Result<[u8; 256], Error> {
     // were 20% slower by the clock on 20,000 histograms of 100 B to 4 KiB
     // windows.
     a[0] += a[1];
+    let mut bits = a[0];
     let (mut root, mut leaf) = (0usize, 2usize);
     for next in 1..n - 1 {
         // `root < next` holds for the first pick: the node made in the step
@@ -2284,6 +2277,7 @@ fn huffman_nbits(freq: &[u32; 256]) -> Result<[u8; 256], Error> {
             a[(leaf - 1) & 255]
         };
         a[next & 255] = w + v;
+        bits += w + v;
     }
     // Phase 2: each internal node's depth, from the root (node n - 2) down.
     // A parent's index is above its child's, so it already holds a depth.
@@ -2329,8 +2323,13 @@ fn huffman_nbits(freq: &[u32; 256]) -> Result<[u8; 256], Error> {
             m += usize::from(f != 0);
         }
         limit_nbits(&mut nbits, &present[..m], MAX_BITS);
+        bits = freq
+            .iter()
+            .zip(&nbits)
+            .map(|(&f, &nb)| u64::from(f) * u64::from(nb))
+            .sum();
     }
-    Ok(nbits)
+    Ok((nbits, bits))
 }
 
 /// Sort the first `n` keys (`count << 8 | symbol`, in symbol order) by count,
@@ -2523,69 +2522,41 @@ fn ctable_from_nbits(nbits: &[u8; 256], freq: Option<&[u32; 256]>) -> Result<Huf
         .rposition(|&nb| nb > 0)
         .ok_or(Error::Corruption)?;
     let huff_log = nbits.iter().copied().max().unwrap_or(0);
-    if huff_log == 0 || huff_log > MAX_BITS {
+    if huff_log == 0 || huff_log > MAX_BITS || max_symbol == 0 {
         return Err(Error::Corruption);
     }
-    if max_symbol == 0 {
-        return Err(Error::Corruption);
-    }
-    // ALLOC-17: recycled via `HuffCTable`'s Drop -- see `huff_pool::take_w`.
-    // The pool is `thread_local!`, so it is `std`-only; `no_std + alloc` (a
-    // supported target -- see lib.rs) allocates fresh, as it does at every
-    // other pool site in this file.
-    #[cfg(all(feature = "std", feature = "alloc"))]
-    let mut weights = huff_pool::take_w();
-    #[cfg(not(all(feature = "std", feature = "alloc")))]
-    let mut weights = Vec::new();
-    weights.resize(max_symbol, 0u8);
-    for (s, slot) in weights.iter_mut().enumerate() {
-        // SAFETY: `max_symbol` is an `rposition` INDEX into a `[u8; 256]`, so it
-        // is at most 255, and `s < weights.len() == max_symbol`.
-        debug_assert!(s < nbits.len());
-        #[allow(unsafe_code)]
-        let nb = *unsafe { nbits.get_unchecked(s) };
-        *slot = if nb == 0 { 0 } else { huff_log + 1 - nb };
-    }
-    let mut wtmp = [0u8; 256];
-    if weights.len() > 255 {
-        return Err(Error::Corruption);
-    }
-    wtmp[..weights.len()].copy_from_slice(&weights);
     // P7: a complete code -- every code this crate's builder makes -- needs no
-    // decode table to find its codes; `canonical_codes` counts them out
+    // decode table to find its codes; `canonical_celt` counts them out
     // directly. An incomplete one still goes through the table, which fills
     // the gap with the implied last weight exactly as a decoder would.
-    if let Some(code) = canonical_codes(nbits, max_symbol, huff_log) {
-        #[cfg(test)]
-        let table = {
-            let table = table_from_weights(None, &mut wtmp, weights.len(), true)?;
-            let (want_nbits, want_code) = codes_from_dtable(&table);
-            assert_eq!((&want_nbits[..], &want_code[..]), (&nbits[..], &code[..]));
-            table
-        };
-        return Ok(finish_ctable(
-            pack_huff_entries(nbits, &code),
-            #[cfg(test)]
-            table,
-            weights,
-            nbits,
-            freq,
-        ));
-    }
-    let table = table_from_weights(None, &mut wtmp, weights.len(), cfg!(test))?;
-    let (out_nbits, code) = codes_from_dtable(&table);
-    // The twin is not kept outside tests: its buffers go back to the pool
-    // here, as `HuffCTable`'s Drop hands them back when it is.
-    #[cfg(all(feature = "std", not(test)))]
-    huff_pool::give(table.table, table.table_x2);
-    Ok(finish_ctable(
-        pack_huff_entries(&out_nbits, &code),
+    let Some((celt, weights)) = canonical_celt(nbits, max_symbol, huff_log) else {
+        let mut w = [0u8; 256];
+        for (w, &nb) in w.iter_mut().zip(&nbits[..max_symbol]) {
+            *w = if nb == 0 { 0 } else { huff_log + 1 - nb };
+        }
+        return ctable_from_weights(&w[..max_symbol]);
+    };
+    #[cfg(test)]
+    let table = {
+        let mut wtmp = weights;
+        let table = table_from_weights(None, &mut wtmp, max_symbol, true)?;
+        let (want_nbits, want_code) = codes_from_dtable(&table);
+        assert_eq!(&want_nbits[..], &nbits[..]);
+        assert_eq!(celt, pack_celt(&want_nbits, &want_code));
+        table
+    };
+    #[cfg(test)]
+    nbits_census::note(huff_log, huff_mean_nbits_x10(nbits, freq));
+    #[cfg(not(test))]
+    let _ = freq;
+    Ok(HuffCTable {
+        celt,
         #[cfg(test)]
         table,
         weights,
-        &out_nbits,
-        freq,
-    ))
+        n_weights: max_symbol as u8,
+        max_nbits: huff_log,
+    })
 }
 
 #[cfg(feature = "alloc")]
@@ -2595,20 +2566,24 @@ pub(crate) fn ctable_from_weights(weights: &[u8]) -> Result<HuffCTable, Error> {
         return Err(Error::Corruption);
     }
     wtmp[..weights.len()].copy_from_slice(weights);
+    let stated = wtmp;
     let table = table_from_weights(None, &mut wtmp, weights.len(), cfg!(test))?;
-    let (out_nbits, code) = codes_from_dtable(&table);
+    let (nbits, code) = codes_from_dtable(&table);
     // The twin is not kept outside tests: its buffers go back to the pool
     // here, as `HuffCTable`'s Drop hands them back when it is.
     #[cfg(all(feature = "std", not(test)))]
     huff_pool::give(table.table, table.table_x2);
-    Ok(finish_ctable(
-        pack_huff_entries(&out_nbits, &code),
+    let max_nbits = nbits.iter().copied().max().unwrap_or(0);
+    #[cfg(test)]
+    nbits_census::note(max_nbits, huff_mean_nbits_x10(&nbits, None));
+    Ok(HuffCTable {
+        celt: pack_celt(&nbits, &code),
         #[cfg(test)]
         table,
-        weights.to_vec(),
-        &out_nbits,
-        None,
-    ))
+        weights: stated,
+        n_weights: weights.len() as u8,
+        max_nbits,
+    })
 }
 
 /// The prefix codes of a complete code with these lengths (`nbits[s]` bits for
@@ -2631,8 +2606,17 @@ pub(crate) fn ctable_from_weights(weights: &[u8]) -> Result<HuffCTable, Error> {
 /// Complete means `sum 2^(huff_log - nbits) == 2^huff_log`. It is also what a
 /// Huffman_Tree_Description requires of the weights it states plus the one it
 /// implies, so an incomplete code here cannot be written as stated anyway.
+///
+/// The codes come out as `celt` holds them, with the weights beside them, in
+/// one pass: `next[nb]` is the next element of that length, code and length
+/// both, and `step[nb]` moves its code on by one. Length 0 has both zero, so
+/// an absent symbol needs no test.
 #[cfg(feature = "alloc")]
-fn canonical_codes(nbits: &[u8; 256], max_symbol: usize, huff_log: u8) -> Option<[u16; 256]> {
+fn canonical_celt(
+    nbits: &[u8; 256],
+    max_symbol: usize,
+    huff_log: u8,
+) -> Option<([u64; 256], [u8; 256])> {
     let log = u32::from(huff_log);
     // Index by `nb & 15`: `nb <= huff_log <= MAX_BITS` (11), checked by the
     // caller, so the mask changes nothing and removes the bounds checks.
@@ -2647,21 +2631,29 @@ fn canonical_codes(nbits: &[u8; 256], max_symbol: usize, huff_log: u8) -> Option
     if kraft != 1 << log {
         return None;
     }
-    let mut next = [0u32; 16];
+    let mut next = [0u64; 16];
+    let mut step = [0u64; 16];
+    let mut weight = [0u8; 16];
     let mut first = 0u32;
     for nb in (1..=log).rev() {
-        next[nb as usize & 15] = first;
-        first = (first + count[nb as usize & 15]) >> 1;
+        let i = nb as usize & 15;
+        next[i] = (u64::from(first) << (64 - nb)) | u64::from(nb);
+        step[i] = 1u64 << (64 - nb);
+        weight[i] = (log + 1 - nb) as u8;
+        first = (first + count[i]) >> 1;
     }
-    let mut code = [0u16; 256];
-    for (c, &nb) in code.iter_mut().zip(&nbits[..=max_symbol]) {
-        if nb != 0 {
-            let slot = &mut next[usize::from(nb & 15)];
-            *c = *slot as u16;
-            *slot += 1;
-        }
+    let mut celt = [0u64; 256];
+    let mut weights = [0u8; 256];
+    for ((c, w), &nb) in celt.iter_mut().zip(&mut weights).zip(&nbits[..=max_symbol]) {
+        let i = usize::from(nb & 15);
+        *c = next[i];
+        // Wraps only after a length's last code.
+        next[i] = next[i].wrapping_add(step[i]);
+        *w = weight[i];
     }
-    Some(code)
+    // The last symbol's weight is implied, not stated.
+    weights[max_symbol & 255] = 0;
+    Some((celt, weights))
 }
 
 /// The `(nbits, code)` of every symbol in a decode table: its first slot,
@@ -2713,12 +2705,15 @@ pub(crate) fn read_tree_tables(src: &[u8]) -> Result<(HuffmanTable, HuffCTable, 
 }
 
 #[cfg(feature = "alloc")]
-fn pack_huff_entries(nbits: &[u8; 256], code: &[u16; 256]) -> [u32; 256] {
-    let mut entry = [0u32; 256];
-    for i in 0..256 {
-        entry[i] = u32::from(code[i]) | (u32::from(nbits[i]) << 16);
+fn pack_celt(nbits: &[u8; 256], code: &[u16; 256]) -> [u64; 256] {
+    let mut celt = [0u64; 256];
+    for ((c, &nb), &code) in celt.iter_mut().zip(nbits).zip(code) {
+        if nb != 0 {
+            debug_assert!(nb <= MAX_BITS && code >> nb == 0);
+            *c = (u64::from(code) << (64 - u32::from(nb))) | u64::from(nb);
+        }
     }
-    entry
+    celt
 }
 
 #[cfg(feature = "alloc")]
@@ -2738,8 +2733,15 @@ pub(crate) fn build_ctable(src: &[u8]) -> Result<HuffCTable, Error> {
 #[cfg(feature = "alloc")]
 #[inline(always)]
 pub(crate) fn build_ctable_from_freq(freq: &[u32; 256]) -> Result<HuffCTable, Error> {
-    let nbits = huffman_nbits(freq)?;
-    ctable_from_nbits(&nbits, Some(freq))
+    build_ctable_and_bits(freq).map(|r| r.0)
+}
+
+/// The table, and the bits these frequencies take in it.
+#[cfg(feature = "alloc")]
+#[inline(always)]
+fn build_ctable_and_bits(freq: &[u32; 256]) -> Result<(HuffCTable, u64), Error> {
+    let (nbits, bits) = huffman_nbits(freq)?;
+    Ok((ctable_from_nbits(&nbits, Some(freq))?, bits))
 }
 
 #[cfg(all(feature = "alloc", test))]
@@ -2795,160 +2797,82 @@ mod nbits_census {
     }
 }
 
+/// A tree description being written: at most 129 bytes, plus the room the FSE
+/// form needs before its length is known.
 #[cfg(feature = "alloc")]
-fn finish_ctable(
-    entry: [u32; 256],
-    #[cfg(test)] table: HuffmanTable,
-    weights_wo_last: Vec<u8>,
-    nbits: &[u8; 256],
-    freq: Option<&[u32; 256]>,
-) -> HuffCTable {
-    let max_nbits = nbits.iter().copied().max().unwrap_or(0);
-    // The freq-weighted mean chose the old `fill` emitter; `emit_celt` has no
-    // such arm, so only the nbits census still reads it.
-    #[cfg(test)]
-    nbits_census::note(max_nbits, huff_mean_nbits_x10(nbits, freq));
-    #[cfg(not(test))]
-    let _ = freq;
-    let mut celt = [0u64; 256];
-    for (c, &e) in celt.iter_mut().zip(entry.iter()) {
-        let nb = e >> 16;
-        if nb != 0 {
-            debug_assert!(nb <= u32::from(MAX_BITS) && (e & 0xFFFF) >> nb == 0);
-            *c = (u64::from(e & 0xFFFF) << (64 - nb)) | u64::from(nb);
-        }
-    }
-    HuffCTable {
-        entry,
-        celt,
-        #[cfg(test)]
-        table,
-        weights_wo_last,
-        max_nbits,
-    }
-}
+pub(crate) type TreeBuf = crate::scratch::StackBuf<{ fse::WEIGHTS_MAX }>;
 
 #[cfg(feature = "alloc")]
 #[inline(always)]
-fn write_tree_raw(weights: &[u8]) -> Result<Vec<u8>, Error> {
+fn write_tree_raw(weights: &[u8]) -> Result<TreeBuf, Error> {
     if weights.is_empty() || weights.len() > 128 {
         return Err(Error::Corruption);
     }
-    let nsym = weights.len();
-    // ALLOC-15: both tree encodings are built and the LOSER is dropped inside
-    // `write_tree`; the winner dies at the end of `encode_literals_section`.
-    // Pooled, with give-backs at both death sites.
-    let mut out = crate::scratch::pool_take(&SC_TREE);
-    out.reserve(1 + nsym.div_ceil(2));
-    out.push(128 + (nsym as u8 - 1));
-    let mut i = 0usize;
-    while i < nsym {
-        let hi = weights[i];
-        let lo = if i + 1 < nsym { weights[i + 1] } else { 0 };
+    let mut out = TreeBuf::default();
+    out.b[0] = 128 + (weights.len() as u8 - 1);
+    for (o, pair) in out.b[1..].iter_mut().zip(weights.chunks(2)) {
+        let hi = pair[0];
+        let lo = pair.get(1).copied().unwrap_or(0);
         if hi > 15 || lo > 15 {
             return Err(Error::Corruption);
         }
-        out.push((hi << 4) | (lo & 0x0F));
-        i += 2;
+        *o = (hi << 4) | lo;
     }
+    out.n = 1 + weights.len().div_ceil(2);
     Ok(out)
 }
 
 #[cfg(feature = "alloc")]
-// `#[inline(never)]`, not `always`: this writes the weight tree -- ONCE per block,
-// so a call is free at that frequency -- while inlining reproduced its
-// whole body at every site, and the hosts here are twinned
-// (baseline / bmi2 / avx2). Same finding as `select_seq_table`, which
-// shrank `write_sequences` from 12,413 to 2,216 instructions.
-#[inline(never)]
-fn write_tree_fse(weights: &[u8]) -> Result<Vec<u8>, Error> {
+#[inline(always)]
+fn write_tree_fse(weights: &[u8]) -> Result<TreeBuf, Error> {
     if weights.len() <= 2 {
         return Err(Error::Corruption);
     }
-    let mut count = [0u32; 13];
+    let mut count = [0u32; 16];
+    let mut top = 0u8;
     for &w in weights {
-        if w as usize >= count.len() {
-            return Err(Error::Corruption);
-        }
-        count[w as usize] += 1;
+        top = top.max(w);
+        count[usize::from(w & 15)] += 1;
     }
-    let total = weights.len() as u32;
-    if count.contains(&total) {
+    // One weight throughout is not a distribution, and none passes MAX_BITS.
+    if top > MAX_BITS || count.contains(&(weights.len() as u32)) {
         return Err(Error::Corruption);
     }
-    let max_sv = count
-        .iter()
-        .rposition(|&c| c > 0)
-        .ok_or(Error::Corruption)?;
-    let table_log = fse::optimal_table_log(6, weights.len(), max_sv).min(6);
-    let norm = fse::normalize_count(&count[..=max_sv], table_log, total, false)?;
-    let ncount = fse::write_ncount(&norm, table_log)?;
-    let ct = fse::FseCTable::from_norm(&norm, table_log)?;
-    // `normalize_count` hands out a POOLED buffer. `ncount_and_ctable` closes
-    // that loop at its own death site; this caller uses `normalize_count`
-    // directly, so it has to. Without it every call here drained the pool by
-    // one and the next take allocated.
-    fse::give_norm_buf(norm);
-    let payload = fse::compress_using_ctable(weights, &ct)?;
-    let csize = ncount.len() + payload.len();
-    if csize == 0 || csize >= 128 {
+    let mut out = TreeBuf::default();
+    let csize = fse::compress_weights(weights, &count[..=usize::from(top)], &mut out.b[1..])?;
+    if !(2..128).contains(&csize) {
         return Err(Error::Corruption);
     }
-    let mut out = Vec::with_capacity(1 + csize);
-    out.push(csize as u8);
-    out.extend_from_slice(&ncount);
-    out.extend_from_slice(&payload);
-    // Both of these are POOLED buffers that die here, and neither loop was
-    // closed: `write_ncount` takes from `SC_NCOUNT` and
-    // `compress_using_ctable` allocates its payload. Same defect as the `norm`
-    // buffer above -- a caller that uses the low-level builders directly owns
-    // the give-back that `ncount_and_ctable` performs for its own callers.
-    fse::give_ncount_buf(ncount);
+    out.b[0] = csize as u8;
+    out.n = 1 + csize;
+    // Lossless for every distribution of weights up to MAX_BITS, so this
+    // check -- a decode table and a decode for every tree -- is for debug
+    // builds. libzstd's `HUF_writeCTable` has none.
+    #[cfg(debug_assertions)]
+    {
+        let mut back = [0u8; 256];
+        let n = fse::decompress_weights_into(&mut back, &out[1..], 255).map(|r| r.0);
+        debug_assert!(matches!(n, Ok(n) if back[..n] == *weights));
+    }
     Ok(out)
 }
 
 /// Pick the shorter of direct 4-bit weights (header >= 128) and FSE-compressed
 /// weights (header < 128), matching libzstd `HUF_writeCTable`.
 #[cfg(feature = "alloc")]
-#[inline(always)]
-pub(crate) fn write_tree(ct: &HuffCTable) -> Result<Vec<u8>, Error> {
-    let weights = &ct.weights_wo_last;
-    let raw = write_tree_raw(weights).ok();
-    let fse = match write_tree_fse(weights) {
-        Ok(fse) if fse.len() > 2 && fse[0] < 128 && fse.len() == 1 + usize::from(fse[0]) => {
-            // ALLOC-18: verify into a STACK buffer. `decompress_weights_into`
-            // already existed and the decoder already used it ("W39: decode
-            // straight into the stack buffer -- no Vec, no copy"); this
-            // verification called the allocating twin and threw the Vec away
-            // one line later. Fifth time in this campaign that the mechanism
-            // was already there and this caller did not use it.
-            let mut wbuf = [0u8; 256];
-            match fse::decompress_weights_into(&mut wbuf, &fse[1..], 255) {
-                Ok((wlen, _)) if wbuf[..wlen] == **weights => Some(fse),
-                _ => None,
-            }
-        }
-        _ => None,
+#[inline(never)]
+pub(crate) fn write_tree(ct: &HuffCTable) -> Result<TreeBuf, Error> {
+    let weights = ct.weights();
+    // The direct form's length is known without writing it.
+    let raw_len = if weights.len() <= 128 {
+        1 + weights.len().div_ceil(2)
+    } else {
+        usize::MAX
     };
-    match (raw, fse) {
-        (Some(r), Some(f)) if f.len() < r.len() => {
-            crate::scratch::pool_give(&SC_TREE, r);
-            Ok(f)
-        }
-        (Some(r), Some(f)) => {
-            crate::scratch::pool_give(&SC_TREE, f);
-            Ok(r)
-        }
-        (Some(r), None) => Ok(r),
-        (None, Some(f)) => Ok(f),
-        _ => Err(Error::Corruption),
+    match write_tree_fse(weights) {
+        Ok(fse) if fse.len() < raw_len => Ok(fse),
+        _ => write_tree_raw(weights),
     }
-}
-
-/// ALLOC-15: give a tree buffer back once it has been copied into a section.
-#[cfg(feature = "alloc")]
-fn give_tree_buf(v: Vec<u8>) {
-    crate::scratch::pool_give(&SC_TREE, v);
 }
 
 #[cfg(feature = "alloc")]
@@ -3050,12 +2974,7 @@ fn body_bytes_exact(ct: &HuffCTable, seg: &[[u32; 256]], n_streams: u32) -> Opti
                 continue;
             }
             any = true;
-            // SAFETY: `h` is a `[u32; 256]` (from `seg: &[[u32; 256]]`) and
-            // `ct.entry` is `[u32; 256]`, so the enumeration index is in range
-            // for both by type.
-            debug_assert!(sym < ct.entry.len());
-            #[allow(unsafe_code)]
-            let nb = *unsafe { ct.entry.get_unchecked(sym) } >> 16;
+            let nb = ct.nbits(sym as u8);
             if nb == 0 {
                 return None;
             }
@@ -3143,6 +3062,14 @@ fn segment_histograms_fill(lits: &[u8], segs: &mut [[u32; 256]]) {
 /// commutativity, so this is byte-exact by construction.
 #[cfg(feature = "alloc")]
 fn hist_count(bytes: &[u8], h: &mut [u32; 256]) {
+    // Clearing and folding three more tables costs more than the waits they
+    // avoid until there are this many bytes (C draws its line at 1500).
+    if bytes.len() < 1500 {
+        for &b in bytes {
+            h[usize::from(b)] += 1;
+        }
+        return;
+    }
     let mut h1 = [0u32; 256];
     let mut h2 = [0u32; 256];
     let mut h3 = [0u32; 256];
@@ -3163,8 +3090,6 @@ fn hist_count(bytes: &[u8], h: &mut [u32; 256]) {
 
 crate::scratch::scratch_slot!(SC_STREAMS: Vec<u8>);
 crate::scratch::scratch_slot!(SC_SEGS: [u32; 256]);
-#[cfg(feature = "alloc")]
-crate::scratch::pool_slot!(SC_TREE: u8);
 
 #[allow(dead_code)] // superseded by the in-place writer; kept as its reference shape.
 fn encode_4_streams(ct: &HuffCTable, src: &[u8]) -> Result<Vec<u8>, Error> {
@@ -3338,11 +3263,14 @@ fn worth_huffman_from(freq: &[u32; 256], n: u32, len: usize) -> bool {
     // it UNDERCOUNTS, and the test fires less often than the true alphabet
     // warrants -- the safe direction, and it is why this cannot regress the
     // large-literal corpora the entropy fix was built for.
-    let distinct = freq.iter().filter(|&&f| f != 0).count() as u64;
+    let (mut distinct, mut sum_sq) = (0u64, 0u64);
+    for &f in freq {
+        distinct += u64::from(f != 0);
+        sum_sq += u64::from(f) * u64::from(f);
+    }
     if distinct.saturating_mul(2) >= len as u64 {
         return false;
     }
-    let sum_sq: u64 = freq.iter().map(|&f| u64::from(f) * u64::from(f)).sum();
     sum_sq.saturating_mul(128) >= u64::from(n) * u64::from(n)
 }
 
@@ -3393,6 +3321,7 @@ pub(crate) fn encode_literals_section_into(
     dst: &mut Vec<u8>,
     lits: &[u8],
     prev: Option<&HuffCTable>,
+    keep: bool,
 ) -> Result<HuffUpdate, Error> {
     let n = lits.len() as u32;
     if n == 0 {
@@ -3440,14 +3369,24 @@ pub(crate) fn encode_literals_section_into(
     // table either -- a segment histogram is the same increments as a whole
     // one, just indexed by segment.
     // ALLOC-6: leased -- `segs` never escapes this function.
-    let mut segs = crate::scratch::lease(&SC_SEGS);
-    segment_histograms_into(lits, preferred, &mut segs);
+    //
+    // Only a previous table asks for the segments' own counts, and the first
+    // block of a frame -- all of a small message -- has none.
     let mut freq = [0u32; 256];
-    for h in segs.iter() {
-        for (s, &c) in h.iter().enumerate() {
-            freq[s] += c;
+    let mut leased;
+    let segs: &[[u32; 256]] = if prev.is_some() && preferred == 4 {
+        leased = crate::scratch::lease(&SC_SEGS);
+        segment_histograms_into(lits, preferred, &mut leased);
+        for h in leased.iter() {
+            for (f, &c) in freq.iter_mut().zip(h) {
+                *f += c;
+            }
         }
-    }
+        &leased
+    } else {
+        hist_count(lits, &mut freq);
+        core::slice::from_ref(&freq)
+    };
     // P10: a section of at most WORTH_SAMPLE literals is sampled whole, so the
     // sample's histogram is `freq` and the test runs on it; counting the
     // literals a second time for it was 6.5K instructions in a 1 KiB message.
@@ -3465,9 +3404,9 @@ pub(crate) fn encode_literals_section_into(
 
     // Explicit match, not `.and_then(closure)`: the closure outlines and
     // carries write_tree's shifts as baseline code inside the twin.
-    let new_tbl = match build_ctable_from_freq(&freq) {
-        Ok(ct) => match write_tree(&ct) {
-            Ok(t) => Some((ct, t)),
+    let new_tbl = match build_ctable_and_bits(&freq) {
+        Ok((ct, bits)) => match write_tree(&ct) {
+            Ok(t) => Some((ct, t, bits)),
             Err(_) => None,
         },
         Err(_) => None,
@@ -3495,10 +3434,10 @@ pub(crate) fn encode_literals_section_into(
             // would SUCCEED (same coverage and 65535 checks), so the 1-stream
             // retry below would not have run either.
             let futile = match &new_tbl {
-                Some((ct, tree)) => {
+                Some((ct, tree, _)) => {
                     match (
-                        body_bytes_exact(prev_ct, &segs, preferred),
-                        body_bytes_exact(ct, &segs, preferred),
+                        body_bytes_exact(prev_ct, segs, preferred),
+                        body_bytes_exact(ct, segs, preferred),
                     ) {
                         (Some(bp), Some(bn)) => bp >= bn + tree.len() + 8,
                         _ => false,
@@ -3535,16 +3474,18 @@ pub(crate) fn encode_literals_section_into(
         }
     }
 
-    // ALLOC-15: `new_tbl`'s tree is consumed by `try_huff_section` (which copies
-    // it into the section) and then dropped -- give it back on the way out.
     // The new table is Huffman-OPTIMAL for these frequencies, so `body_new <=
     // body_prev` always and this candidate is the one that usually wins. Append
     // it STRAIGHT INTO `dst` and truncate on the rare loss, instead of packing
     // every candidate into a staging buffer and copying the winner out.
     let mark = dst.len();
     let mut in_dst = 0usize;
-    if let Some((ct, tree)) = new_tbl {
-        {
+    if let Some((ct, tree, bits)) = new_tbl {
+        // A section is at least a 3-byte header, the tree, and the codes with
+        // one end mark (exactly that, for one stream). When that cannot beat
+        // the best so far it is a certain loss, known before a code is written.
+        let least = 3 + tree.len() + (bits + 1).div_ceil(8) as usize;
+        if least < best_len {
             crate::prof::note_lit_try(3);
             let appended =
                 try_huff_section_append(dst, 2, preferred, n, &tree, &ct, lits).or_else(|| {
@@ -3565,15 +3506,16 @@ pub(crate) fn encode_literals_section_into(
                     if let Some(old) = best.take() {
                         sec_pool_give(old);
                     }
-                    // ALLOC-11: MOVE, don't clone -- the clone was copying a
-                    // 12 KiB table for nothing.
-                    update = HuffUpdate::New(ct);
+                    update = if keep {
+                        HuffUpdate::New(alloc::sync::Arc::new(ct))
+                    } else {
+                        HuffUpdate::Dropped
+                    };
                 }
                 // Lost (or failed): rewind, leaving whatever `best` holds.
                 _ => dst.truncate(mark),
             }
         }
-        give_tree_buf(tree);
     }
 
     // Raw only gets built if nothing beat it -- and now it is never BUILT at
@@ -3614,7 +3556,7 @@ pub(crate) fn encode_literals_section(
     prev: Option<&HuffCTable>,
 ) -> Result<(Vec<u8>, HuffUpdate), Error> {
     let mut v = Vec::new();
-    let u = encode_literals_section_into(&mut v, lits, prev)?;
+    let u = encode_literals_section_into(&mut v, lits, prev, true)?;
     Ok((v, u))
 }
 
@@ -3965,6 +3907,18 @@ fn raw_or_rle_parts(lits: &[u8], rle: bool) -> ([u8; 3], usize, &[u8]) {
 #[cfg(all(test, feature = "alloc"))]
 mod tests {
 
+    /// `huffman_nbits`, with the bits it reports checked against the lengths.
+    fn nbits_counted(freq: &[u32; 256]) -> Result<[u8; 256], Error> {
+        let (nbits, bits) = huffman_nbits(freq)?;
+        let want: u64 = freq
+            .iter()
+            .zip(&nbits)
+            .map(|(&f, &nb)| u64::from(f) * u64::from(nb))
+            .sum();
+        assert_eq!(bits, want);
+        Ok(nbits)
+    }
+
     /// The codes a decode table built from `nbits` assigns, as the encoder
     /// derived them before P7.
     fn dtable_codes(nbits: &[u8; 256]) -> ([u8; 256], [u16; 256]) {
@@ -3980,7 +3934,7 @@ mod tests {
         codes_from_dtable(&table)
     }
 
-    /// P7: `canonical_codes` gives every complete code the codes its decode
+    /// P7: `canonical_celt` gives every complete code the codes its decode
     /// table assigns, and refuses every code that is not complete.
     #[test]
     fn canonical_codes_are_the_decode_table_codes() {
@@ -4017,20 +3971,20 @@ mod tests {
             let (want_nbits, want_code) = dtable_codes(&nbits);
             assert_eq!(want_nbits, nbits);
             assert_eq!(
-                canonical_codes(&nbits, max_symbol, huff_log),
-                Some(want_code)
+                canonical_celt(&nbits, max_symbol, huff_log).map(|r| r.0),
+                Some(pack_celt(&nbits, &want_code))
             );
 
             // One symbol fewer leaves a gap; one more oversubscribes.
             let mut short = nbits;
             short[syms[rand(n)]] = 0;
             let short_max = short.iter().rposition(|&nb| nb > 0).unwrap();
-            assert_eq!(canonical_codes(&short, short_max, huff_log), None);
+            assert_eq!(canonical_celt(&short, short_max, huff_log), None);
             if n < 256 {
                 let mut over = nbits;
                 over[syms[n]] = huff_log;
                 let over_max = over.iter().rposition(|&nb| nb > 0).unwrap();
-                assert_eq!(canonical_codes(&over, over_max, huff_log), None);
+                assert_eq!(canonical_celt(&over, over_max, huff_log), None);
             }
         }
     }
@@ -4058,13 +4012,13 @@ mod tests {
                     _ => 1 + (1u32 << rand(28)),
                 };
             }
-            let Ok(nbits) = huffman_nbits(&freq) else {
+            let Ok(nbits) = nbits_counted(&freq) else {
                 continue;
             };
             let max_symbol = nbits.iter().rposition(|&nb| nb > 0).unwrap();
             let huff_log = *nbits.iter().max().unwrap();
             assert!(
-                canonical_codes(&nbits, max_symbol, huff_log).is_some(),
+                canonical_celt(&nbits, max_symbol, huff_log).is_some(),
                 "round {round}: incomplete {:?}",
                 &nbits[..nsym]
             );
@@ -4133,7 +4087,7 @@ mod tests {
                 assert_eq!(sec[0] & 3, 2, "Huffman Compressed literals n={n}");
                 match upd {
                     HuffUpdate::New(_) => {}
-                    HuffUpdate::Unchanged => panic!("expected a new Huffman table n={n}"),
+                    _ => panic!("expected a new Huffman table n={n}"),
                 }
                 assert!(
                     huff_section_roundtrips(&sec, &src),
@@ -4444,7 +4398,7 @@ mod tests {
         assert_eq!(sec[0] & 3, 2, "expected Compressed Huffman literals");
         match upd {
             HuffUpdate::New(_) => {}
-            HuffUpdate::Unchanged => panic!("expected a new Huffman table"),
+            _ => panic!("expected a new Huffman table"),
         }
         // Skip the 3-5 byte literals header and decode the Huffman payload.
         let lit_type = sec[0] & 3;
@@ -4738,7 +4692,7 @@ mod tests {
             for (i, f) in freq.iter_mut().take(n).enumerate() {
                 *f = 1 + (1u32 << (i % 31)) / (1 + i as u32);
             }
-            let a = huffman_nbits(&freq).expect("tree");
+            let a = nbits_counted(&freq).expect("tree");
             assert!(a.iter().all(|&v| v <= MAX_BITS));
         }
     }
@@ -4904,7 +4858,7 @@ mod tests {
                     _ => 1 + (next() % (1 + (next() % 4096))) as u32,
                 };
             }
-            let got = huffman_nbits(&freq);
+            let got = nbits_counted(&freq);
             let want = huffman_nbits_tree(&freq);
             assert_eq!(got, want, "case {case}, kind {kind}, alpha {alpha}");
             checked += usize::from(want.is_ok());
@@ -4912,15 +4866,15 @@ mod tests {
         assert!(checked > 5000);
         // The top of the range: every count u32::MAX, and one among ones.
         let mut top = [u32::MAX; 256];
-        assert_eq!(huffman_nbits(&top), huffman_nbits_tree(&top));
+        assert_eq!(nbits_counted(&top), huffman_nbits_tree(&top));
         top = [1; 256];
         top[200] = u32::MAX;
-        assert_eq!(huffman_nbits(&top), huffman_nbits_tree(&top));
+        assert_eq!(nbits_counted(&top), huffman_nbits_tree(&top));
         // Fewer than two symbols: both refuse.
         let mut one = [0u32; 256];
-        assert!(huffman_nbits(&one).is_err());
+        assert!(nbits_counted(&one).is_err());
         one[7] = 9;
-        assert!(huffman_nbits(&one).is_err());
+        assert!(nbits_counted(&one).is_err());
         assert!(huffman_nbits_tree(&one).is_err());
     }
 
@@ -5105,7 +5059,7 @@ mod tests {
                     })
                     .collect();
                 let Ok(ct) = build_ctable(&src) else { continue };
-                let Ok(tree) = write_tree_fse(&ct.weights_wo_last) else {
+                let Ok(tree) = write_tree_fse(ct.weights()) else {
                     continue;
                 };
                 if tree[0] >= 128 {
@@ -5218,8 +5172,8 @@ mod tests {
             src.extend_from_slice(fox);
         }
         let ct = build_ctable(&src).expect("build");
-        let raw = write_tree_raw(&ct.weights_wo_last).expect("raw tree");
-        let fse_tree = write_tree_fse(&ct.weights_wo_last).expect("FSE tree");
+        let raw = write_tree_raw(ct.weights()).expect("raw tree");
+        let fse_tree = write_tree_fse(ct.weights()).expect("FSE tree");
         for (name, desc) in [("raw", &raw), ("fse", &fse_tree)] {
             let (dt, ct2, used) = read_tree_tables(desc).expect(name);
             let (want_dt, want_used) = read_table(None, desc, Tables::X2).unwrap();
@@ -5228,13 +5182,12 @@ mod tests {
             assert_eq!(dt.table_x2, want_dt.table_x2, "{name}");
             assert_eq!(dt.max_bits, want_dt.max_bits, "{name}");
             let weights = if desc[0] >= 128 {
-                ct.weights_wo_last.clone()
+                ct.weights().to_vec()
             } else {
                 fse::decompress_weights(&desc[1..], 255).unwrap().0
             };
             let want_ct = ctable_from_weights(&weights).unwrap();
-            assert_eq!(ct2.weights_wo_last, want_ct.weights_wo_last, "{name}");
-            assert_eq!(ct2.entry, want_ct.entry, "{name}");
+            assert_eq!(ct2.weights(), want_ct.weights(), "{name}");
             assert_eq!(ct2.celt, want_ct.celt, "{name}");
             assert_eq!(ct2.max_nbits, want_ct.max_nbits, "{name}");
         }
@@ -5259,12 +5212,12 @@ mod tests {
         assert_ne!(size_fmt, 0, "4-stream size format, got {size_fmt}");
         match upd {
             HuffUpdate::New(_) => {}
-            HuffUpdate::Unchanged => panic!("expected a new Huffman table"),
+            _ => panic!("expected a new Huffman table"),
         }
         assert!(huff_section_roundtrips(&sec, &src), "4-stream read_table");
 
         let ct = build_ctable(&src).expect("build");
-        let raw = write_tree_raw(&ct.weights_wo_last).expect("raw tree");
+        let raw = write_tree_raw(ct.weights()).expect("raw tree");
         assert!(raw[0] >= 128, "direct 4-bit weight header");
         let (t_raw, n_raw) = read_table(None, &raw, Tables::X2).expect("read raw tree");
         assert_eq!(n_raw, raw.len());
@@ -5275,16 +5228,16 @@ mod tests {
             .expect("raw-tree decode");
         assert_eq!(out, src);
 
-        let fse = write_tree_fse(&ct.weights_wo_last).expect("FSE tree");
+        let fse = write_tree_fse(ct.weights()).expect("FSE tree");
         assert!(fse[0] < 128, "FSE-compressed weight header");
         assert_eq!(fse.len(), 1 + usize::from(fse[0]));
         let (got_w, _) = fse::decompress_weights(&fse[1..], 255).expect("weights");
         assert_eq!(
             got_w,
-            ct.weights_wo_last,
+            ct.weights(),
             "FSE weight roundtrip len got={} want={}",
             got_w.len(),
-            ct.weights_wo_last.len()
+            ct.weights().len()
         );
         let (t_fse, n_fse) = read_table(None, &fse, Tables::X2).expect("read FSE tree");
         assert_eq!(n_fse, fse.len());
