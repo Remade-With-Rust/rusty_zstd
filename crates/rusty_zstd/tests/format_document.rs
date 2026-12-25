@@ -598,3 +598,148 @@ fn huffman_weights_table_stops_at_symbol_11() {
         Error::Corruption,
     );
 }
+
+/// A compressed block of Huffman-coded literals and no sequences. `tree` is a
+/// Huffman tree description; with four streams the jump table is written
+/// from the first three.
+fn huffman_literals_block(regen: usize, tree: &[u8], streams: &[&[u8]]) -> Vec<u8> {
+    let four = streams.len() == 4;
+    let mut payload = tree.to_vec();
+    if four {
+        for s in &streams[..3] {
+            payload.extend_from_slice(&(s.len() as u16).to_le_bytes());
+        }
+    }
+    for s in streams {
+        payload.extend_from_slice(s);
+    }
+    // Compressed_Literals_Block, Size_Format 00 (one stream) or 01 (four),
+    // both sizes in 10 bits.
+    let h = 2 | (u32::from(four) << 2) | ((regen as u32) << 4) | ((payload.len() as u32) << 14);
+    let mut body = vec![h as u8, (h >> 8) as u8, (h >> 16) as u8];
+    body.extend_from_slice(&payload);
+    body.push(0); // Number_of_Sequences
+    body
+}
+
+/// Weights 1 and 1 for literals 0 and 1, given directly (headerByte 127 + 2,
+/// then one nibble each); literal 2's weight is 2 by completion. Codes: 0 is
+/// 00, 1 is 01, 2 is 1.
+const TREE_1_1: [u8; 2] = [0x81, 0x11];
+
+/// 0.3.9: "`Compressed_Size` can never be `==0`. Even in single-stream
+/// scenario, assuming an empty content, it must be `>=1`, since it contains
+/// at least the final end bit flag", and "`Stream4_Size` is necessarily
+/// `>= 1`". A stream that decodes no literal still holds that byte.
+#[test]
+fn huffman_streams_hold_their_end_bit_byte() {
+    let frame = |regen, streams: &[&[u8]]| {
+        let mut f = header(10);
+        push_block(
+            &mut f,
+            true,
+            2,
+            &huffman_literals_block(regen, &TREE_1_1, streams),
+        );
+        f
+    };
+    // Six literals in four streams: 2 + 2 + 2, and none in the fourth.
+    let two = backward(&[(1, 1), (1, 1)]);
+    let flag = backward(&[]);
+    valid(
+        "fourth stream of the flag alone",
+        &frame(6, &[&two, &two, &two, &flag]),
+        None,
+        &[2; 6],
+    );
+    corrupt(
+        "fourth stream of 0 bytes",
+        &frame(6, &[&two, &two, &two, &[]]),
+        None,
+        Error::Corruption,
+    );
+    // One stream and no literals.
+    valid(
+        "one stream of the flag alone",
+        &frame(0, &[&flag]),
+        None,
+        &[],
+    );
+    corrupt(
+        "one stream of 0 bytes",
+        &frame(0, &[&[]]),
+        None,
+        Error::Corruption,
+    );
+}
+
+/// 0.3.8: the last weight is deduced "by completing to the nearest power of
+/// 2. It's necessarily non 0. If it's not possible to reach a clean power of
+/// 2 with a single `Weight` value, the Huffman Tree Description is considered
+/// invalid." And "the least frequent symbol receives a `Weight` of 1.
+/// Consequently, the `Weight` 1 is necessarily present."
+#[test]
+fn huffman_last_weight_completes_to_a_power_of_2() {
+    // Literals 2, 0, 1 under codes 1, 00, 01.
+    let stream = backward(&[(1, 1), (0, 2), (1, 2)]);
+    let frame = |tree: &[u8]| {
+        let mut f = header(10);
+        push_block(
+            &mut f,
+            true,
+            2,
+            &huffman_literals_block(3, tree, &[&stream]),
+        );
+        f
+    };
+    valid("weights 1, 1 (and 2)", &frame(&TREE_1_1), None, &[2, 0, 1]);
+    // 4 + 1 = 5: the next power of 2 is 8, and 3 is no single weight's share.
+    corrupt(
+        "weights 3, 1",
+        &frame(&[0x81, 0x31]),
+        None,
+        Error::Corruption,
+    );
+    // 2 + 2 = 4 completes with a weight of 3 to 8, but no weight is 1: the
+    // same code lengths as weights 1, 1 and 2, one step up. libzstd 1.5.7,
+    // 1.6.0 and `dev` reject it too.
+    corrupt(
+        "weights 2, 2 (and 3)",
+        &frame(&[0x81, 0x22]),
+        None,
+        Error::Corruption,
+    );
+    // 0: nothing to complete.
+    corrupt(
+        "weights 0, 0",
+        &frame(&[0x81, 0x00]),
+        None,
+        Error::Corruption,
+    );
+}
+
+/// 0.4.7: "raw content dictionaries have no minimum size, a dictionary
+/// smaller than 8 bytes is always raw content", even one that starts with
+/// the dictionary magic number.
+#[test]
+fn raw_dictionaries_under_8_bytes() {
+    let magic_led = [0x37, 0xA4, 0x30, 0xEC, b'x', b'y', b'z'];
+    for dict in [&b"abcdef"[..], &magic_led[..]] {
+        let d = Dictionary::from_bytes(dict).expect("raw content");
+        assert_eq!((d.id(), d.content()), (0, dict), "{dict:?}");
+        // One match of the whole dictionary.
+        let n = dict.len() as u32;
+        let mut f = header(10);
+        push_block(
+            &mut f,
+            true,
+            2,
+            &one_sequence_block(&[], (0, n, n + 3), None),
+        );
+        valid("a match of the whole dictionary", &f, Some(dict), dict);
+        assert_eq!(
+            rusty_zstd::decompress_using_dict(&f, &d).as_deref(),
+            Ok(dict)
+        );
+    }
+}
