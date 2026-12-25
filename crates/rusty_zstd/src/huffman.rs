@@ -2654,12 +2654,14 @@ fn canonical_codes(nbits: &[u8; 256], max_symbol: usize, huff_log: u8) -> Option
         first = (first + count[nb as usize & 15]) >> 1;
     }
     let mut code = [0u16; 256];
+    // No branch on whether a byte occurs: which ones do changes with every
+    // section, so that branch mispredicted. An absent symbol (`nb == 0`)
+    // reads `next[0]`, which the loop above never sets, so it gets code 0
+    // as before, and does not advance it.
     for (c, &nb) in code.iter_mut().zip(&nbits[..=max_symbol]) {
-        if nb != 0 {
-            let slot = &mut next[usize::from(nb & 15)];
-            *c = *slot as u16;
-            *slot += 1;
-        }
+        let slot = &mut next[usize::from(nb & 15)];
+        *c = *slot as u16;
+        *slot += u32::from(nb != 0);
     }
     Some(code)
 }
@@ -2811,12 +2813,19 @@ fn finish_ctable(
     #[cfg(not(test))]
     let _ = freq;
     let mut celt = [0u64; 256];
-    for (c, &e) in celt.iter_mut().zip(entry.iter()) {
+    // The last symbol with a code is the one `weights_wo_last` leaves out, so
+    // every entry past it is 0 and its word stays the 0 it starts at.
+    let used = (weights_wo_last.len() + 1).min(256);
+    debug_assert!(entry[used..].iter().all(|&e| e == 0));
+    for (c, &e) in celt[..used].iter_mut().zip(&entry[..used]) {
         let nb = e >> 16;
-        if nb != 0 {
-            debug_assert!(nb <= u32::from(MAX_BITS) && (e & 0xFFFF) >> nb == 0);
-            *c = (u64::from(e & 0xFFFF) << (64 - nb)) | u64::from(nb);
-        }
+        debug_assert!(nb <= u32::from(MAX_BITS) && (nb == 0 || (e & 0xFFFF) >> nb == 0));
+        // No branch on absent symbols, as in `canonical_codes`. An absent
+        // symbol's entry is 0 (code 0, length 0), so its word comes out 0
+        // with no mask. The shift is taken mod 64 only so that `64 - 0` does
+        // not overflow it (a panic in debug builds).
+        debug_assert!(nb != 0 || e == 0);
+        *c = (u64::from(e & 0xFFFF) << ((64 - nb) & 63)) | u64::from(nb);
     }
     HuffCTable {
         entry,
@@ -3978,6 +3987,57 @@ mod tests {
         }
         let table = table_from_weights(None, &mut wtmp, max_symbol, false).unwrap();
         codes_from_dtable(&table)
+    }
+
+    /// The packed code words against the branchy form they replaced: present
+    /// symbols get their code left-aligned with the length in the low bits,
+    /// absent ones stay 0, and so does an absent symbol's entry (the words
+    /// rely on it: they are not masked). Alphabets of 2 to 256 symbols. The
+    /// codes themselves are checked by
+    /// `canonical_codes_are_the_decode_table_codes`.
+    #[test]
+    fn celt_words_match_the_branchy_form() {
+        let mut x = 0xA076_1D64_78BD_642Fu64;
+        let mut rand = move |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
+        };
+        let (mut absent_seen, mut full) = (0u32, 0u32);
+        for round in 0..3000 {
+            let mut freq = [0u32; 256];
+            if round % 10 == 0 {
+                // Every byte present: the loop runs over all 256.
+                for f in freq.iter_mut() {
+                    *f = 1 + (rand(5000) >> rand(1 + round % 13)) as u32;
+                }
+            } else {
+                let live = 2 + rand(255) as usize;
+                for _ in 0..live {
+                    let sym = rand(256) as usize;
+                    freq[sym] += 1 + (rand(5000) >> rand(1 + round % 13)) as u32;
+                }
+            }
+            if freq.iter().filter(|&&f| f > 0).count() < 2 {
+                continue;
+            }
+            let ct = build_ctable_from_freq(&freq).expect("ctable");
+            full += u32::from(ct.entry.iter().all(|&e| e >> 16 != 0));
+            for (i, (&e, &c)) in ct.entry.iter().zip(ct.celt.iter()).enumerate() {
+                let nb = e >> 16;
+                assert!(nb != 0 || e == 0, "round {round} symbol {i}: entry {e:#x}");
+                let want = if nb != 0 {
+                    (u64::from(e & 0xFFFF) << (64 - nb)) | u64::from(nb)
+                } else {
+                    0
+                };
+                assert_eq!(c, want, "round {round} symbol {i}");
+                absent_seen += u32::from(nb == 0 && i < 255);
+            }
+        }
+        assert!(absent_seen > 10_000, "{absent_seen}");
+        assert_eq!(full, 300, "full alphabets");
     }
 
     /// P7: `canonical_codes` gives every complete code the codes its decode
