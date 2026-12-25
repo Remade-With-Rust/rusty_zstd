@@ -524,6 +524,9 @@ pub(crate) struct BitCStream {
 
 #[cfg(feature = "alloc")]
 impl BitCStream {
+    /// Only the tests start an empty stream; the coders build theirs with
+    /// a capacity.
+    #[cfg(test)]
     pub(crate) fn new() -> Self {
         Self {
             buf: alloc::vec::Vec::new(),

@@ -1095,6 +1095,10 @@ impl FseCTable {
             .into()
     }
 
+    /// One symbol through the bit-stream coder. The encoder's own paths have
+    /// their own writers; this is kept as the reference they are tested
+    /// against.
+    #[cfg(test)]
     #[inline(always)]
     pub(crate) fn encode(&self, state: &mut u32, bits: &mut crate::bit::BitCStream, symbol: usize) {
         let d = self.delta_at(symbol);
@@ -1109,6 +1113,8 @@ impl FseCTable {
             .into();
     }
 
+    /// The final state into the bit-stream coder; test reference, as `encode`.
+    #[cfg(test)]
     #[inline(always)]
     pub(crate) fn flush(&self, state: u32, bits: &mut crate::bit::BitCStream) {
         bits.add_bits(u64::from(state), u32::from(self.table_log));
@@ -1510,10 +1516,29 @@ pub(crate) fn write_ncount(norm: &[i16], table_log: u8) -> Result<Vec<u8>, Error
     Ok(out)
 }
 
-/// Two-state FSE compress of a byte slice (Huffman weights / generic).
+/// Room for the most payload bytes [`compress_using_ctable`] can produce. The
+/// first two of at most 255 symbols set the states and emit nothing; the
+/// other 253 emit at most `table_log` (<= 6) bits each. With the two final
+/// states and the end mark that is at most 1,531 bits, 192 bytes (160 at
+/// log 5, the log every tree gets), and a flush stores a whole 8-byte word.
+const FSE_WEIGHTS_BUF: usize = 256;
+
+/// Two-state FSE compress of a Huffman tree's weights, APPENDED to `dst`.
 /// Matches libzstd `FSE_compress_usingCTable` on a 64-bit `BIT_CStream`.
+///
+/// Only the tree writer calls this: at most 255 symbols, `table_log` at most
+/// 6. Anything larger is refused with `Corruption`, so the payload always
+/// fits a fixed stack buffer. The tree writer treats a refusal as any other
+/// failure there: it keeps the direct 4-bit form when the tree has one (at
+/// most 128 weights), and otherwise the section does without the new table.
+/// No refusal is reachable from it: a tree has at most 255 weights and gets
+/// log 5.
 #[cfg(feature = "alloc")]
-pub(crate) fn compress_using_ctable(src: &[u8], table: &FseCTable) -> Result<Vec<u8>, Error> {
+pub(crate) fn compress_using_ctable(
+    dst: &mut Vec<u8>,
+    src: &[u8],
+    table: &FseCTable,
+) -> Result<(), Error> {
     // Its own BMI2 twin (the 621a140 pattern): this is the Huffman tree
     // header's FSE bitstream, a variable-shift loop outside every other twin.
     #[cfg(all(target_arch = "x86_64", feature = "std"))]
@@ -1521,72 +1546,164 @@ pub(crate) fn compress_using_ctable(src: &[u8], table: &FseCTable) -> Result<Vec
         crate::kreach::hit(crate::kreach::K_FSE_CTABLE);
         // SAFETY: runtime CPUID guard; identical body.
         #[allow(unsafe_code)]
-        return unsafe { compress_using_ctable_bmi2(src, table) };
+        return unsafe { compress_using_ctable_bmi2(dst, src, table) };
     }
     crate::kreach::miss(crate::kreach::K_FSE_CTABLE);
-    compress_using_ctable_inner(src, table)
+    compress_using_ctable_inner(dst, src, table)
 }
 
 #[cfg(all(target_arch = "x86_64", feature = "std"))]
 #[target_feature(enable = "bmi2,lzcnt")]
 #[allow(unsafe_code)]
-unsafe fn compress_using_ctable_bmi2(src: &[u8], table: &FseCTable) -> Result<Vec<u8>, Error> {
-    compress_using_ctable_inner(src, table)
+unsafe fn compress_using_ctable_bmi2(
+    dst: &mut Vec<u8>,
+    src: &[u8],
+    table: &FseCTable,
+) -> Result<(), Error> {
+    compress_using_ctable_inner(dst, src, table)
+}
+
+/// The weights' bitstream, written into a stack buffer.
+///
+/// [`crate::bit::BitCStream`] grows a `Vec` from empty and checks for room on
+/// every flush, and its `add_bits` checks for a full container and an
+/// all-ones mask on every symbol. None of that can happen here: the payload
+/// is bounded ([`FSE_WEIGHTS_BUF`]), a symbol emits at most 6 bits, and the
+/// coder flushes after at most four symbols, so the 64-bit container never
+/// holds more than 7 + 4 * 6 bits.
+struct WeightBits {
+    buf: [u8; FSE_WEIGHTS_BUF],
+    pos: usize,
+    container: u64,
+    bit_pos: u32,
+}
+
+impl WeightBits {
+    #[inline(always)]
+    fn add(&mut self, value: u32, nb_bits: u32) {
+        debug_assert!(nb_bits < 32 && self.bit_pos + nb_bits < 64);
+        let mask = (1u64 << (nb_bits & 31)) - 1;
+        self.container |= (u64::from(value) & mask) << (self.bit_pos & 63);
+        self.bit_pos += nb_bits;
+    }
+
+    #[inline(always)]
+    fn flush(&mut self) {
+        // `pos` stays at most 192 (see `FSE_WEIGHTS_BUF`), so the 8-byte
+        // store fits; bytes past `pos` are never published.
+        let at = self.pos.min(FSE_WEIGHTS_BUF - 8);
+        self.buf[at..at + 8].copy_from_slice(&self.container.to_le_bytes());
+        let nbytes = self.bit_pos >> 3;
+        self.pos = at + nbytes as usize;
+        self.container = if nbytes == 8 {
+            0
+        } else {
+            self.container >> (nbytes * 8)
+        };
+        self.bit_pos &= 7;
+    }
 }
 
 #[inline(always)]
-fn compress_using_ctable_inner(src: &[u8], table: &FseCTable) -> Result<Vec<u8>, Error> {
-    if src.len() <= 2 {
+fn compress_using_ctable_inner(
+    dst: &mut Vec<u8>,
+    src: &[u8],
+    table: &FseCTable,
+) -> Result<(), Error> {
+    if src.len() <= 2 || src.len() > 255 || table.table_log > 6 || table.state_table.is_empty() {
         return Err(Error::Corruption);
     }
-    // T4: `i` starts at `src.len()` and EVERY access below decrements first, so
-    // `i < src.len()` holds at every read. LLVM cannot follow that through the
-    // unrolled 2/4-way tail, so it bounds-checked a per-SYMBOL access.
+    let delta = table.delta.as_slice();
+    let states = table.state_table.as_slice();
+    // `from_norm` builds `1 << table_log` states, a power of two; masking an
+    // index keeps every read in bounds without a branch. A valid table never
+    // produces an index the mask would change.
+    let state_mask = states.len() - 1;
+    debug_assert!(states.len().is_power_of_two());
+    let mut bits = WeightBits {
+        buf: [0u8; FSE_WEIGHTS_BUF],
+        pos: 0,
+        container: 0,
+        bit_pos: 0,
+    };
+    let none = FseCDelta { nb: 0, find: 0 };
+    let init = |symbol: u8| -> u32 {
+        let d = delta.get(usize::from(symbol)).copied().unwrap_or(none);
+        let nb_bits_out = (d.nb.wrapping_add(1 << 15)) >> 16;
+        let value = (nb_bits_out << 16).wrapping_sub(d.nb);
+        let idx = ((value >> nb_bits_out) as i32).wrapping_add(d.find) as usize;
+        u32::from(states[idx & state_mask])
+    };
     #[inline(always)]
-    #[allow(unsafe_code)]
-    fn at(src: &[u8], i: usize) -> usize {
-        debug_assert!(i < src.len());
-        (*unsafe { src.get_unchecked(i) }) as usize
+    fn encode(
+        bits: &mut WeightBits,
+        delta: &[FseCDelta],
+        states: &[u16],
+        state_mask: usize,
+        state: &mut u32,
+        symbol: u8,
+    ) {
+        let d = delta
+            .get(usize::from(symbol))
+            .copied()
+            .unwrap_or(FseCDelta { nb: 0, find: 0 });
+        let nb_bits_out = state.wrapping_add(d.nb) >> 16;
+        bits.add(*state, nb_bits_out);
+        let idx = ((*state >> (nb_bits_out & 31)) as i32).wrapping_add(d.find) as usize;
+        *state = u32::from(states[idx & state_mask]);
     }
-    let mut bits = crate::bit::BitCStream::new();
-    let mut i = src.len();
-    let mut state1: u32;
-    let mut state2: u32;
+    // The same order of states and symbols as libzstd's two-state coder: the
+    // input is read backwards, the last two symbols seed the states, and the
+    // odd one out (if any) goes to state 1 first.
+    let mut rest = src;
+    let (mut state1, mut state2);
     if src.len() & 1 != 0 {
-        i -= 1;
-        state1 = table.init_state2(at(src, i));
-        i -= 1;
-        state2 = table.init_state2(at(src, i));
-        i -= 1;
-        table.encode(&mut state1, &mut bits, at(src, i));
+        let (&a, r) = rest.split_last().ok_or(Error::Corruption)?;
+        let (&b, r) = r.split_last().ok_or(Error::Corruption)?;
+        let (&c, r) = r.split_last().ok_or(Error::Corruption)?;
+        state1 = init(a);
+        state2 = init(b);
+        encode(&mut bits, delta, states, state_mask, &mut state1, c);
         bits.flush();
+        rest = r;
     } else {
-        i -= 1;
-        state2 = table.init_state2(at(src, i));
-        i -= 1;
-        state1 = table.init_state2(at(src, i));
+        let (&a, r) = rest.split_last().ok_or(Error::Corruption)?;
+        let (&b, r) = r.split_last().ok_or(Error::Corruption)?;
+        state2 = init(a);
+        state1 = init(b);
+        rest = r;
     }
     if ((src.len() - 2) & 2) != 0 {
-        i -= 1;
-        table.encode(&mut state2, &mut bits, at(src, i));
-        i -= 1;
-        table.encode(&mut state1, &mut bits, at(src, i));
+        let (&a, r) = rest.split_last().ok_or(Error::Corruption)?;
+        let (&b, r) = r.split_last().ok_or(Error::Corruption)?;
+        encode(&mut bits, delta, states, state_mask, &mut state2, a);
+        encode(&mut bits, delta, states, state_mask, &mut state1, b);
+        bits.flush();
+        rest = r;
+    }
+    // What is left is a multiple of four; walk it backwards in fours.
+    for quad in rest.rchunks_exact(4) {
+        encode(&mut bits, delta, states, state_mask, &mut state2, quad[3]);
+        encode(&mut bits, delta, states, state_mask, &mut state1, quad[2]);
+        encode(&mut bits, delta, states, state_mask, &mut state2, quad[1]);
+        encode(&mut bits, delta, states, state_mask, &mut state1, quad[0]);
         bits.flush();
     }
-    while i >= 4 {
-        i -= 1;
-        table.encode(&mut state2, &mut bits, at(src, i));
-        i -= 1;
-        table.encode(&mut state1, &mut bits, at(src, i));
-        i -= 1;
-        table.encode(&mut state2, &mut bits, at(src, i));
-        i -= 1;
-        table.encode(&mut state1, &mut bits, at(src, i));
-        bits.flush();
+    let log = u32::from(table.table_log);
+    bits.add(state2, log);
+    bits.flush();
+    bits.add(state1, log);
+    bits.flush();
+    // End mark `1` plus zero pad, matching `BIT_closeCStream`.
+    bits.add(1, 1);
+    bits.flush();
+    let mut len = bits.pos;
+    if bits.bit_pos > 0 {
+        bits.buf[len.min(FSE_WEIGHTS_BUF - 1)] = bits.container as u8;
+        len += 1;
     }
-    table.flush(state2, &mut bits);
-    table.flush(state1, &mut bits);
-    Ok(bits.close())
+    dst.extend_from_slice(&bits.buf[..len.min(FSE_WEIGHTS_BUF)]);
+    Ok(())
 }
 
 /// Build an NCount header + CTable from symbol counts (`max_log` 5..=9).
@@ -2024,6 +2141,108 @@ mod tests {
         assert_eq!(t.accuracy_log, 6);
         assert_eq!(t.decode.len(), 64);
         assert_eq!(t.decode[0].symbol & !SHORT, 0);
+    }
+
+    /// The tree writer's weight coder against the two-state coder it replaced
+    /// (`BitCStream`, `init_state2`, `encode`, `flush`, kept here as the
+    /// reference): the same bytes for every length the tree can have, and the
+    /// decoder reads the weights back.
+    #[test]
+    fn weight_coder_matches_the_bit_stream_coder() {
+        fn reference(src: &[u8], ct: &FseCTable) -> Vec<u8> {
+            let mut bits = crate::bit::BitCStream::new();
+            let mut i = src.len();
+            let (mut s1, mut s2);
+            if src.len() & 1 != 0 {
+                i -= 1;
+                s1 = ct.init_state2(src[i] as usize);
+                i -= 1;
+                s2 = ct.init_state2(src[i] as usize);
+                i -= 1;
+                ct.encode(&mut s1, &mut bits, src[i] as usize);
+                bits.flush();
+            } else {
+                i -= 1;
+                s2 = ct.init_state2(src[i] as usize);
+                i -= 1;
+                s1 = ct.init_state2(src[i] as usize);
+            }
+            if ((src.len() - 2) & 2) != 0 {
+                i -= 1;
+                ct.encode(&mut s2, &mut bits, src[i] as usize);
+                i -= 1;
+                ct.encode(&mut s1, &mut bits, src[i] as usize);
+                bits.flush();
+            }
+            while i >= 4 {
+                ct.encode(&mut s2, &mut bits, src[i - 1] as usize);
+                ct.encode(&mut s1, &mut bits, src[i - 2] as usize);
+                ct.encode(&mut s2, &mut bits, src[i - 3] as usize);
+                ct.encode(&mut s1, &mut bits, src[i - 4] as usize);
+                i -= 4;
+                bits.flush();
+            }
+            ct.flush(s2, &mut bits);
+            ct.flush(s1, &mut bits);
+            bits.close()
+        }
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let mut checked = 0;
+        for round in 0..2000 {
+            let len = 3 + round % 253;
+            // Real trees are mostly small weights with a few large ones. A
+            // weight is at most 11 (the format document, 0.4.9), and the
+            // decoders reject a table naming 12.
+            let top = 1 + (next() % 11) as u8;
+            let weights: Vec<u8> = (0..len)
+                .map(|_| {
+                    let r = next();
+                    if r % 3 == 0 {
+                        0
+                    } else {
+                        (r >> 8) as u8 % (top + 1)
+                    }
+                })
+                .collect();
+            let mut count = [0u32; 13];
+            for &w in &weights {
+                count[w as usize] += 1;
+            }
+            if count.contains(&(len as u32)) {
+                continue;
+            }
+            let max_sv = count.iter().rposition(|&c| c > 0).unwrap();
+            // A tree always gets log 5 from `optimal_table_log`; every other
+            // round uses 6, the largest log the coder takes.
+            let table_log = if round % 2 == 0 {
+                optimal_table_log(6, len, max_sv).min(6)
+            } else {
+                6
+            };
+            let norm = normalize_count(&count[..=max_sv], table_log, len as u32, false).unwrap();
+            let ct = FseCTable::from_norm(&norm, table_log).unwrap();
+            let mut got = vec![0xAA];
+            compress_using_ctable(&mut got, &weights, &ct).unwrap();
+            assert_eq!(got[0], 0xAA, "appends, keeps what was there");
+            let want = reference(&weights, &ct);
+            assert_eq!(&got[1..], &want[..], "len {len}, weights {weights:?}");
+            let mut hdr = write_ncount(&norm, table_log).unwrap();
+            hdr.extend_from_slice(&want);
+            let mut back = [0u8; 256];
+            let (n, _) = decompress_weights_into(&mut back, &hdr, 255).unwrap();
+            assert_eq!(&back[..n], &weights[..], "len {len}");
+            checked += 1;
+        }
+        assert!(
+            checked > 1500,
+            "only {checked} cases had two or more weights"
+        );
     }
 
     #[test]

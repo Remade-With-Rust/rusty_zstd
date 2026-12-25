@@ -2889,21 +2889,31 @@ fn write_tree_fse(weights: &[u8]) -> Result<Vec<u8>, Error> {
     // directly, so it has to. Without it every call here drained the pool by
     // one and the next take allocated.
     fse::give_norm_buf(norm);
-    let payload = fse::compress_using_ctable(weights, &ct)?;
-    let csize = ncount.len() + payload.len();
+    // One pooled buffer for the whole tree (size byte, NCount, payload): the
+    // payload is appended in place, not built in a `Vec` of its own and
+    // copied. `write_tree` gives the loser back to `SC_TREE` and the winner
+    // goes back there after the section is written, so take from it too.
+    let mut out = crate::scratch::pool_take(&SC_TREE);
+    out.reserve(1 + ncount.len() + 128);
+    out.push(0);
+    out.extend_from_slice(&ncount);
+    // `write_ncount` takes from `SC_NCOUNT`; this caller owns the give-back
+    // that `ncount_and_ctable` performs for its own callers.
+    fse::give_ncount_buf(ncount);
+    // A refused or oversized payload gives the buffer back to `SC_TREE`, like
+    // the success path's loser does in `write_tree`.
+    let csize = match fse::compress_using_ctable(&mut out, weights, &ct) {
+        Ok(()) => out.len() - 1,
+        Err(e) => {
+            crate::scratch::pool_give(&SC_TREE, out);
+            return Err(e);
+        }
+    };
     if csize == 0 || csize >= 128 {
+        crate::scratch::pool_give(&SC_TREE, out);
         return Err(Error::Corruption);
     }
-    let mut out = Vec::with_capacity(1 + csize);
-    out.push(csize as u8);
-    out.extend_from_slice(&ncount);
-    out.extend_from_slice(&payload);
-    // Both of these are POOLED buffers that die here, and neither loop was
-    // closed: `write_ncount` takes from `SC_NCOUNT` and
-    // `compress_using_ctable` allocates its payload. Same defect as the `norm`
-    // buffer above -- a caller that uses the low-level builders directly owns
-    // the give-back that `ncount_and_ctable` performs for its own callers.
-    fse::give_ncount_buf(ncount);
+    out[0] = csize as u8;
     Ok(out)
 }
 
@@ -5178,7 +5188,7 @@ mod tests {
                         _ => 1 + (next() % 11) as u8,
                     })
                     .collect();
-                b.extend_from_slice(&fse::compress_using_ctable(&w, &ct).unwrap());
+                fse::compress_using_ctable(&mut b, &w, &ct).unwrap();
                 Some(w)
             } else {
                 for _ in 0..n {
