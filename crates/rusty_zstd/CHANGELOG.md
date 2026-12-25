@@ -7,6 +7,63 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.6](https://github.com/Remade-With-Rust/rusty_zstd/compare/rusty_zstd-v0.5.5...rusty_zstd-v0.5.6) - 2026-12-25
+
+Six more pull requests by [@rickeyski](https://github.com/rickeyski): a crash on
+ESP32, faster compression of small inputs, and a decoder that follows the latest
+zstd format document. Thank you. Compressed output is byte-identical to 0.5.5.
+
+### Fixed
+
+- *(encode)* **on ESP32 (Xtensa), the first `compress` call could crash** in firmware
+  built at `opt-level = "s"`. A compiler bug
+  ([espressif/llvm-project#140](https://github.com/espressif/llvm-project/issues/140))
+  is triggered by locals aligned to 64 bytes, and there are none on Xtensa now
+  (#51, #55, by @rickeyski)
+- *(decode)* a one-stream literal section of 0 bytes is read to its end, so a corrupt
+  stream in it is refused (#50, #56, by @rickeyski)
+
+### Changed
+
+- *(decode)* **the decoder is stricter**: it follows the zstd format document up to
+  0.4.9 (#57, by @rickeyski). It now refuses an FSE table with a single symbol, a
+  table of Huffman weights that names a symbol above 11, an RLE block in a frame
+  with a window of 0, and a match into the dictionary from a block that starts
+  after `Window_Size` bytes. The two reserved values of `Frame_Content_Size` are
+  refused by the header functions too. zstd's documentation says its compressor
+  never wrote the first three. 18,720 files written by C zstd 1.5.7, 0.4.1 and
+  0.5.5, most with small windows and a dictionary or prefix, all still decode. The
+  README's new "Format reference" has the rules one by one
+- *(encode)* building a Huffman table takes 1.6 to 2.75 KB more stack on ESP32
+  targets, and four heap allocations fewer without `std`, as measured by the
+  author (#52)
+
+### Performance
+
+- *(encode)* Huffman code lengths are built in one array instead of a tree (#52), and
+  the literals of a small block are counted once instead of twice (#54, both by
+  @rickeyski). CPU cycles against 0.5.5 on x86-64, mean of four files, range of two
+  runs:
+
+  | input | level 1 | level 3 |
+  |---:|---:|---:|
+  | 100 B | -14% | -13% to -14% |
+  | 256 B | -18% to -19% | -18% |
+  | 1 KiB | -20% to -21% | -17% to -19% |
+  | 4 KiB | -11% to -12% | -9% to -11% |
+  | 16 KiB | -7% to -9% | -3% |
+  | 128 KiB | -3% to -6% | 0% |
+
+  C zstd with a reused context is still ahead at every size: ours has 0.55 to 0.62
+  times its speed up to 1 KiB, and 0.94 to 0.98 times at 128 KiB
+
+### Tests
+
+- *(decode)* the test of 58 extra bits in one sequence reaches the assembly loop,
+  which it was meant to do and did not (#53, by @rickeyski)
+- 60,180 inputs compress to the same bytes as in 0.5.5, and 6.3 million frames,
+  most of them damaged, decode to the same bytes or fail in both
+
 ## [0.5.5](https://github.com/Remade-With-Rust/rusty_zstd/compare/rusty_zstd-v0.5.4...rusty_zstd-v0.5.5) - 2026-12-24
 
 Six pull requests by [@rickeyski](https://github.com/rickeyski): a decoder that

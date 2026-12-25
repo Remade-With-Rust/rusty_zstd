@@ -6,6 +6,14 @@ based on [Keep a Changelog](https://keepachangelog.com/); this project uses
 
 ## [Unreleased]
 
+### Released -- 0.5.6 (2026-12-25): six pull requests by @rickeyski (#52-#57)
+
+- ESP32: `compress` no longer crashes in firmware built at `opt-level = "s"` (#51, #55).
+- Small inputs compress in 13% to 21% fewer cycles up to 1 KiB, about 10% at 4 KiB, with the
+  same output (#52, #54). C with a reused context stays ahead.
+- The decoder follows the format document to 0.4.9 and refuses a few malformed frames it
+  accepted (#50, #56, #57); a test that missed the assembly loop reaches it (#53).
+
 ### Released -- 0.5.5 (2026-12-24): six pull requests by @rickeyski (#44-#49)
 
 - `Decompressor::decompress_into`: whole frames on a reused decoder (#44). The
