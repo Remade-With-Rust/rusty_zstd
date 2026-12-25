@@ -224,14 +224,33 @@ pub(crate) fn row_tag_mask<const RL: u32>(tags: &[u8], want: u8) -> RowMask {
 
 /// 16 row positions on one cache line. The storage unit of `RowTable::pos`:
 /// a `Vec` of these is 64-byte aligned, so a row starts on a line boundary.
+///
+/// Not on Xtensa: see [`TagLine`].
 #[cfg(feature = "alloc")]
-#[repr(C, align(64))]
+#[repr(C)]
+#[cfg_attr(not(target_arch = "xtensa"), repr(align(64)))]
 #[derive(Clone, Copy)]
 pub(crate) struct PosLine([u32; 16]);
 
 /// 64 row tags on one cache line. The storage unit of `RowTable::tags`.
+///
+/// ## Not line-aligned on Xtensa
+///
+/// The Xtensa backend of LLVM (every esp toolchain to 1.100.0.0, LLVM 23.1.2)
+/// keeps a local aligned past 32 bytes by moving the stack pointer up after
+/// `entry`, then reads the stack-passed arguments from the moved pointer:
+/// <https://github.com/espressif/llvm-project/issues/140>. A
+/// `resize(.., TagLine(..))` inlined into `encode_oneshot_into`, which takes
+/// more than six argument words, put such a local in its frame at opt-level
+/// `s`. The function then read a null `&AdvancedOptions` and faulted
+/// (`LoadProhibited`) on the first `compress` call on a classic ESP32.
+/// ESP32-class chips do not cache internal SRAM, so the alignment gains
+/// nothing there. With natural alignment no local needs the stack realigned.
+/// The layout stays 64 contiguous bytes per line, so `RowTable::put` and the
+/// output are unchanged.
 #[cfg(feature = "alloc")]
-#[repr(C, align(64))]
+#[repr(C)]
+#[cfg_attr(not(target_arch = "xtensa"), repr(align(64)))]
 #[derive(Clone, Copy)]
 pub(crate) struct TagLine([u8; 64]);
 
