@@ -46,10 +46,12 @@ A pure-Rust Zstandard codec that is **interoperable in both directions with the 
 reference**, ships the whole product surface rather than a decoder, and lands
 **within ~2-4% of C on compressed size across the level range**:
 
-- **Format: all of RFC 8878.** Raw / RLE / Compressed blocks, Huffman literals
-  (1-stream and 4-stream, treeless), FSE sequences in all four modes, repeat
-  offsets, skippable frames, multi-frame concatenation, content size, dictionary
-  IDs, and the XXH64 content checksum.
+- **Format: RFC 8878, as revised up to the zstd format document 0.4.9.** Raw /
+  RLE / Compressed blocks, Huffman literals (1-stream and 4-stream, treeless),
+  FSE sequences in all four modes, repeat offsets, skippable frames,
+  multi-frame concatenation, content size, dictionary IDs, and the XXH64
+  content checksum. Where the document and the RFC differ, and where we are
+  stricter than libzstd: [Format reference](#format-reference).
 - **Compress *and* decompress.** Levels **−7…22** with all **nine** libzstd
   strategies — fast, dfast, greedy, lazy, lazy2, btlazy2, btopt, btultra,
   btultra2 — not a fast-path stand-in for the high levels.
@@ -507,6 +509,50 @@ implementation cannot leak into the dependency graph.
 Fetch the oracle with `pwsh scripts/fetch-oracle.ps1`, or point
 `RUSTY_ZSTD_ORACLE` at any `zstd` binary whose `--version` says 1.5.7. Details:
 [`third_party/zstd/README.md`](third_party/zstd/README.md).
+
+### Format reference
+
+RFC 8878 is version 0.3.7 of facebook/zstd's
+[format document](https://github.com/facebook/zstd/blob/dev/doc/zstd_compression_format.md),
+fixed in 2021. The document has been revised since, and `rusty_zstd` follows
+its latest version, **0.4.9** (December 2026). The rules below hold on every
+decode path: one-shot, a reused `Decompressor`, streaming, and with a
+dictionary or a prefix.
+
+**What the document adds to RFC 8878.** Most rows make corrupt some frames
+that the RFC's text leaves open. 0.4.6's offset rule and 0.4.7 allow something
+instead.
+
+| Version | Rule |
+|---|---|
+| 0.3.8 | 4-stream Huffman literals hold at least 6 literals. (Added in December 2022, before the number changed.) |
+| 0.3.8 | A Huffman tree names at least two literals, weight 1 among them, and its implied last weight must bring the total to a power of 2. |
+| 0.3.9 | Every Huffman stream holds at least its end-bit byte, so a 4-stream section is at least 10 bytes and the fourth stream is never empty. |
+| 0.4.5 | `Block_Maximum_Size` bounds a block's content as well as its output. An RLE block's content is 1 byte. |
+| 0.4.6 | An offset may equal `Window_Size`. Once `Window_Size` bytes of the frame are decoded, the dictionary is dropped. |
+| 0.4.7 | A raw-content dictionary has no minimum size. One under 8 bytes is always raw content. |
+| 0.4.8 | `Frame_Content_Size` values 2^64-2 and 2^64-1 are reserved, and corrupt. |
+| 0.4.9 | An FSE-compressed Huffman weights table names symbols 0 to 11 only. |
+
+**The one point the document leaves open.** 0.4.6 does not say where within a
+block the dictionary is dropped. `rusty_zstd` decides as each compressed block
+starts, as libzstd 1.6.0 does: a block that starts short of `Window_Size` may
+reach the dictionary throughout, and a later block may not. Checking at every
+match instead would reject frames libzstd decodes. No encoder we tried,
+libzstd's or ours, writes a frame on which the two readings differ.
+
+**Where `rusty_zstd` is stricter than libzstd.** libzstd accepts some frames
+that the document or the RFC calls corrupt. It lists them, each with the last
+release that accepts it, in
+[`decompressor_permissive.md`](https://github.com/facebook/zstd/blob/dev/doc/decompressor_permissive.md):
+for example, FSE tables of one symbol (RFC 8878 4.1.1), Huffman codes of 12
+bits, and the 0.4.5, 0.4.8 and 0.4.9 rows above. `rusty_zstd` follows the
+document and rejects them. It also rejects a dictionary whose Huffman table
+names symbol 12 or uses 12-bit codes. libzstd's `dev` branch accepts those in
+dictionaries, because its v0.7 trainer wrote them, but the document makes no
+such exception, so such a dictionary does not load here. libzstd's current
+encoder and trainer write none of these frames, so the gate above, where every
+frame libzstd writes must decode here, still holds.
 
 ## Platform support
 
