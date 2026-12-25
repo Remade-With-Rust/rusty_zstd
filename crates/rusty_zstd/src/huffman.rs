@@ -3086,9 +3086,8 @@ fn body_bytes_exact(ct: &HuffCTable, seg: &[[u32; 256]], n_streams: u32) -> Opti
 fn segment_histograms_into(lits: &[u8], n_streams: u32, out: &mut Vec<[u32; 256]>) {
     out.clear();
     if n_streams != 4 {
-        let mut h = [0u32; 256];
-        hist_count(lits, &mut h);
-        out.push(h);
+        out.push([0u32; 256]);
+        hist_count(lits, &mut out[0]);
         return;
     }
     out.resize(4, [0u32; 256]);
@@ -3104,10 +3103,11 @@ fn segment_histograms(lits: &[u8], n_streams: u32) -> Vec<[u32; 256]> {
 }
 
 /// P10: the four segments are counted in lockstep, each into its own table.
-/// That is what `hist_count`'s four sub-tables are for -- consecutive equal
-/// bytes increment different tables, so no increment waits on the one before
-/// -- with the segments' own tables as the four: no sub-tables to zero (3 KiB
-/// a segment) and none to fold in (768 adds a segment). The fourth segment is
+/// That is what four sub-tables are for (see `hist_count_split`) --
+/// consecutive equal bytes increment different tables, so no increment waits
+/// on the one before -- with the segments' own tables as the four: no
+/// sub-tables to zero (3 KiB a segment) and none to fold in (768 adds a
+/// segment). The fourth segment is
 /// the shortest; the first three's last bytes are counted after the lockstep.
 /// Counts are counts, so the histograms are the same.
 fn segment_histograms_fill(lits: &[u8], segs: &mut [[u32; 256]]) {
@@ -3135,14 +3135,28 @@ fn segment_histograms_fill(lits: &[u8], segs: &mut [[u32; 256]]) {
     }
 }
 
-/// C's `HIST_count_parallel` shape: a single count table serializes on the
-/// store-to-load forward of the SAME slot whenever bytes repeat -- on runs,
-/// every increment waits ~5 cycles for the previous one. Four independent
-/// sub-tables round-robin the increments so consecutive equal bytes hit
-/// different slots; the final fold is 256 adds x 3. Counts are IDENTICAL by
-/// commutativity, so this is byte-exact by construction.
+/// Counts a 1-stream section: at least 8 and fewer than 256 literals
+/// (`encode_literals_section_into` takes 4 streams from 256).
+///
+/// One table. It was four (`hist_count_split`, kept below as the reference),
+/// so that a byte equal to the one before it increments another table and
+/// does not wait on that store. For fewer than 256 bytes the four tables had a
+/// fixed price larger than the count: 3 KiB zeroed and 768 adds to fold them,
+/// per section. Repeats still happen (2-8% of these sections' literals in
+/// generated messages, up to 25% in Silesia's nci), and each now waits on one
+/// store; on a Cortex-A76 the single table was faster on both. The counts are
+/// the same either way.
 #[cfg(feature = "alloc")]
 fn hist_count(bytes: &[u8], h: &mut [u32; 256]) {
+    for &b in bytes {
+        h[usize::from(b)] += 1;
+    }
+}
+
+/// The four-table count `hist_count` used before, kept as its reference:
+/// increments round-robin over four tables, then a fold.
+#[cfg(test)]
+fn hist_count_split(bytes: &[u8], h: &mut [u32; 256]) {
     let mut h1 = [0u32; 256];
     let mut h2 = [0u32; 256];
     let mut h3 = [0u32; 256];
@@ -4695,6 +4709,38 @@ mod tests {
                 off = end;
             }
             assert_eq!(got.len(), 4);
+        }
+    }
+
+    /// The one-table count of a 1-stream section equals the four-table count
+    /// it replaced, at every length a 1-stream section can have and
+    /// beyond, with runs of one byte, and through `segment_histograms_into`.
+    #[test]
+    fn short_sections_count_in_one_table() {
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        for len in 0..300usize {
+            for shape in 0..3 {
+                let lits: Vec<u8> = (0..len)
+                    .map(|i| {
+                        x ^= x << 13;
+                        x ^= x >> 7;
+                        x ^= x << 17;
+                        match shape {
+                            0 => x as u8,
+                            1 if (i / 11) % 2 == 0 => b'a',
+                            _ => x as u8 % 7,
+                        }
+                    })
+                    .collect();
+                let (mut got, mut want) = ([0u32; 256], [0u32; 256]);
+                hist_count(&lits, &mut got);
+                hist_count_split(&lits, &mut want);
+                assert_eq!(got, want, "len {len}, shape {shape}");
+                let mut segs = vec![[7u32; 256]; 3];
+                segment_histograms_into(&lits, 1, &mut segs);
+                assert_eq!(segs.len(), 1);
+                assert_eq!(segs[0], want, "len {len}, shape {shape}");
+            }
         }
     }
 
