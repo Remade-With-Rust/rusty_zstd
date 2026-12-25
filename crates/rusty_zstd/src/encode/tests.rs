@@ -2069,3 +2069,34 @@ fn retained_memory_stays_inside_the_stated_bound() {
         );
     }
 }
+
+/// The floor under which a first block below lazy takes Predefined unpriced:
+/// 72 sequences for literal and match lengths, 36 for offsets. An earlier
+/// table, a lazy strategy or an offset Predefined cannot code each lift it.
+#[test]
+fn few_sequences_take_the_predefined_table() {
+    let pick = |norm: &[i16], log: u8, total: u32, prev, low, force| {
+        // Two symbols, evenly: far cheaper in a table of their own.
+        let mut counts = [0u32; 36];
+        counts[9] = total / 2;
+        counts[11] = total - total / 2;
+        let len = if log == 5 { 32 } else { 36 };
+        select_seq_table(&counts[..len], len, 8, norm, log, prev, low, force, 9)
+            .unwrap()
+            .0
+    };
+    let (ll, of) = (&fse::DEFAULT_LL_NORM[..], &fse::DEFAULT_OF_NORM[..]);
+    assert_eq!(pick(ll, 6, 71, None, false, false), 0);
+    assert_eq!(pick(ll, 6, 72, None, false, false), 2);
+    assert_eq!(pick(of, 5, 35, None, false, false), 0);
+    assert_eq!(pick(of, 5, 36, None, false, false), 2);
+    assert_eq!(pick(ll, 6, 71, None, true, false), 2);
+    assert_eq!(pick(of, 5, 35, None, false, true), 2);
+    let mut before = [0u32; 36];
+    before[9] = 20;
+    before[11] = 20;
+    let mut norm = [0i16; 64];
+    let (n, log) = fse::norm_and_log(&before, 8, false, &mut norm).unwrap();
+    let prev = fse::FseCTable::from_norm(&norm[..n], log).unwrap();
+    assert_eq!(pick(ll, 6, 40, Some(&prev), false, false), 3);
+}

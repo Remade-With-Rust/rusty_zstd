@@ -1547,9 +1547,20 @@ pub(crate) fn select_seq_table<'a>(
             &basic_owned
         }
     };
-    // Too few symbols for a table of their own and no earlier one to repeat:
-    // Predefined is all that is left, whatever it costs.
-    let floor = 8;
+    // Too few sequences for a table of their own and no earlier one to repeat:
+    // Predefined, whatever it costs.
+    //
+    // Below lazy the floor is C's (`ZSTD_selectEncodingType` at strategy fast):
+    // 72 sequences for literal and match lengths, 36 for offsets. A table can
+    // still win a byte or so under it, but pricing one took a fifth of the time
+    // of a 1 KiB message at L1. Measured 2026-12-25 on messages of 1 KiB: L1
+    // about 20% faster for 0.13% more bytes, L3 about 14% for 0.21%; no more
+    // bytes on average at 256 B, and nothing measurable from 4 KiB up.
+    let floor = if use_low_prob {
+        8
+    } else {
+        (9u32 << default_log) >> 3
+    };
     if prev.is_none() && !force_compressed && total < floor {
         let table = match cached {
             Some(t) => SeqTable::Static(t),
