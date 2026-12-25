@@ -2070,6 +2070,38 @@ fn retained_memory_stays_inside_the_stated_bound() {
     }
 }
 
+/// Offset codes above 28 (512 MiB and more) are outside the Predefined table.
+/// When the previous block's table lacks them too, both prices are "cannot
+/// code this", and that tie must not go to Repeat.
+#[test]
+fn repeat_table_must_be_able_to_code_the_block() {
+    let mut before = [0u32; 32];
+    before[3] = 9;
+    before[5] = 7;
+    let mut norm = [0i16; 64];
+    let (n, log) = fse::norm_and_log(&before, 8, false, &mut norm).unwrap();
+    let prev = fse::FseCTable::from_norm(&norm[..n], log).unwrap();
+    for total in 2u32..=12 {
+        let mut counts = [0u32; 32];
+        counts[29] = 1;
+        counts[5] = total - 1;
+        let (mode, table, _) = select_seq_table(
+            &counts,
+            32,
+            8,
+            &fse::DEFAULT_OF_NORM,
+            5,
+            Some(&prev),
+            false,
+            true,
+            5,
+        )
+        .unwrap();
+        assert_eq!(mode, 2, "total {total}");
+        assert!(table.can_encode_symbol(29) && table.can_encode_symbol(5));
+    }
+}
+
 /// The floor under which a first block below lazy takes Predefined unpriced:
 /// 72 sequences for literal and match lengths, 36 for offsets. An earlier
 /// table, a lazy strategy or an offset Predefined cannot code each lift it.

@@ -1575,7 +1575,9 @@ pub(crate) fn select_seq_table<'a>(
 
     if let Some(p) = prev {
         let c = p.bit_cost(counts);
-        if c <= best_cost {
+        // A table that cannot code this block is no candidate, even against a
+        // Predefined one that cannot either (offset codes above 28).
+        if c < u64::MAX / 4 && c <= best_cost {
             best_mode = 3;
             // ALLOC-5: borrow the caller's table instead of cloning it.
             best_table = Some(SeqTable::Ref(p));
