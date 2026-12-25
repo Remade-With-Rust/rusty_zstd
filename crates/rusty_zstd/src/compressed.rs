@@ -614,14 +614,19 @@ fn decode_huff_streams(
     // first three decode `(Regenerated_Size + 3) / 4` bytes each and the
     // fourth the rest, "which may be up to 3 bytes smaller" -- so it is EMPTY
     // when Regenerated_Size is 6 or 9, and its stream must then hold no
-    // symbol (`decode_4x` still checks it is consumed exactly). The format
-    // also requires "a minimum of 6 bytes ... for the 4 streams mode", which
-    // is what makes the three full segments fit: `3 * chunk <= n` for every
+    // symbol (`decode_4x` still checks it is consumed exactly).
+    //
+    // The minimum of 6 literals is not in RFC 8878, whose 4-stream sizes run
+    // from 0 and which would admit 3 (1+1+1+0) and 4 (1+1+1+1). It is in
+    // facebook/zstd's format document (`doc/zstd_compression_format.md`, from
+    // 0.3.8): "a minimum of 6 bytes is required for the 4 streams mode". It is
+    // what makes the three full segments fit: `3 * chunk <= n` for every
     // `n >= 6`.
     //
     // The old check had both edges wrong: it rejected the valid empty fourth
     // segment (6 and 9) and accepted 4 literals, which the minimum rules
-    // out. libzstd 1.5.7 and 1.6.0 agree with the RFC on all of these.
+    // out. libzstd 1.5.7 and 1.6.0 agree with the format document on all of
+    // these.
     let n = out.len();
     if n < 6 {
         return Err(Error::Corruption);

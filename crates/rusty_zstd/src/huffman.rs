@@ -160,7 +160,16 @@ impl HuffmanTable {
     #[inline(always)]
     pub(crate) fn decode_stream(&self, src: &[u8], dst: &mut [u8]) -> Result<(), Error> {
         if dst.is_empty() {
-            return Ok(());
+            // No symbol to decode, but RFC 8878 4.2.2 still wants the stream
+            // "entirely and exactly consumed": its final-bit flag and nothing
+            // else. This returned `Ok` unread, so a one-stream section of 0
+            // literals took any stream, where libzstd refuses one with bits
+            // left over.
+            return if BitRev::new(src)?.finished_exactly() {
+                Ok(())
+            } else {
+                Err(Error::Corruption)
+            };
         }
         if self.wide.ready() {
             return self.wide.decode1(src, dst);
@@ -2637,6 +2646,10 @@ pub(crate) fn ctable_from_weights(weights: &[u8]) -> Result<HuffCTable, Error> {
 /// That is the same code a decode table built from these weights assigns, at
 /// `first slot >> (huff_log - nbits)`, without building one.
 ///
+/// It is the canonical code of RFC 1951 section 3.2.2 (`next_code`) taken from
+/// the other end: DEFLATE starts at its shortest codes and adds a bit at each
+/// longer length, zstd starts at its longest and drops one.
+///
 /// Complete means `sum 2^(huff_log - nbits) == 2^huff_log`. It is also what a
 /// Huffman_Tree_Description requires of the weights it states plus the one it
 /// implies, so an incomplete code here cannot be written as stated anyway.
@@ -4594,6 +4607,26 @@ mod tests {
             }
             let a = huffman_nbits(&freq).expect("tree");
             assert!(a.iter().all(|&v| v <= MAX_BITS));
+        }
+    }
+
+    /// No symbol to decode still reads the stream: the flag alone passes,
+    /// anything more (or no flag) is corrupt.
+    #[test]
+    fn empty_output_stream_is_consumed_exactly() {
+        let ct = build_ctable(b"abracadabra, abracadabra").expect("build");
+        assert!(ct.table.decode_stream(&[0x01], &mut []).is_ok());
+        let bad: [&[u8]; 7] = [
+            &[],
+            &[0x00],
+            &[0x02],
+            &[0x03],
+            &[0x80],
+            &[0x00, 0x01],
+            &[0xff, 0xff, 0x01],
+        ];
+        for s in bad {
+            assert!(ct.table.decode_stream(s, &mut []).is_err(), "{s:02x?}");
         }
     }
 
