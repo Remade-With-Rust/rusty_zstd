@@ -3989,6 +3989,37 @@ mod tests {
         }
     }
 
+    /// `hist_count` against a plain count, on both sides of the length where
+    /// it changes to four tables: random bytes, runs of one byte and a small
+    /// alphabet. After `short_sections_count_in_one_table` by @rickeyski
+    /// (#59).
+    #[test]
+    fn hist_count_counts() {
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        for len in (0..300usize).chain(1490..1510) {
+            for shape in 0..3 {
+                let lits: Vec<u8> = (0..len)
+                    .map(|i| {
+                        x ^= x << 13;
+                        x ^= x >> 7;
+                        x ^= x << 17;
+                        match shape {
+                            0 => x as u8,
+                            1 if (i / 11) % 2 == 0 => b'a',
+                            _ => x as u8 % 7,
+                        }
+                    })
+                    .collect();
+                let mut got = [0u32; 256];
+                hist_count(&lits, &mut got);
+                for (b, &n) in (0u8..=255).zip(&got) {
+                    let want = lits.iter().filter(|&&l| l == b).count();
+                    assert_eq!(n as usize, want, "len {len}, shape {shape}, byte {b}");
+                }
+            }
+        }
+    }
+
     /// Every code `huffman_nbits` builds is complete, so the encoder never
     /// takes `ctable_from_nbits`'s decode-table fallback.
     #[test]
