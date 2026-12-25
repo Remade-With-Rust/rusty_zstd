@@ -650,7 +650,11 @@ fn decode_zstd_frame(
                     out.extend_from_slice(payload);
                 }
                 BlockType::Rle => {
-                    if bh.size > block_max {
+                    // Block_Maximum_Size bounds the block's content as well
+                    // as what it regenerates (the format document, 0.4.5),
+                    // and an RLE block's content is 1 byte: over a maximum
+                    // of 0 (a single-segment frame of 0 bytes) it is corrupt.
+                    if bh.size.max(1) > block_max {
                         return Err(Error::BlockTooLarge);
                     }
                     if bh.size as usize > out_cap.saturating_sub(out.len()) {
@@ -752,9 +756,13 @@ fn skip_blocks(r: &mut Reader<'_>, header: FrameHeader) -> Result<(), Error> {
         if bh.ty == BlockType::Compressed {
             // Size-find still walks the payload; decode is the unsupported part.
         }
-        if matches!(bh.ty, BlockType::Raw | BlockType::Compressed)
-            && bh.size > header.block_size_max()
-        {
+        // An RLE block's content is its 1 byte (see `BlockType::Rle` above).
+        let content = if bh.ty == BlockType::Rle {
+            bh.size.max(1)
+        } else {
+            bh.size
+        };
+        if content > header.block_size_max() {
             return Err(Error::BlockTooLarge);
         }
         let _ = r.take(bh.payload_len() as usize)?;

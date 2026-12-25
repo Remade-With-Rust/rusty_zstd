@@ -5143,38 +5143,67 @@ mod tests {
         );
     }
 
-    /// The most bits eight weights can take, 48: a table of 64 states with one
-    /// for each symbol. Our encoder never writes one, so the test above has at
-    /// most 40, and would pass if the fast loop stopped too late.
+    /// The most bits eight weights can take, 48: six each, from states of
+    /// symbols of probability 1 in a table of 64 states. A weights table may
+    /// name symbols 0 to 11 only (the format document, 0.4.9), so it has at
+    /// most 11 of those, and eight such weights in a row take a stream that
+    /// keeps choosing them. Our encoder never writes such a table, so the test
+    /// above has at most 40, and would pass if the fast loop stopped too late.
+    /// Half the streams here are encoded from chosen weights, mostly of
+    /// probability 1; the other half are random bytes after the same table.
     #[test]
     fn weights_of_six_bits_each_match_oracle() {
-        let mut few = [1i16; 13];
-        few[0] = 64 - 12;
+        let mut norm = [1i16; 12];
+        norm[0] = 64 - 11;
+        let head = fse::write_ncount(&norm, 6).unwrap();
+        let ct = fse::FseCTable::from_norm(&norm, 6).unwrap();
         let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
         let rounds = if cfg!(miri) { 150 } else { 4_000 };
-        let mut good = 0;
-        for norm in [&[1i16; 64][..], &few] {
-            let head = fse::write_ncount(norm, 6).unwrap();
-            for round in 0..rounds {
-                let mut b = head.clone();
-                for _ in 0..2 + round % 100 {
-                    x ^= x << 13;
-                    x ^= x >> 7;
-                    x ^= x << 17;
-                    b.push((x >> 32) as u8);
+        let (mut good, mut runs) = (0, 0);
+        for round in 0..rounds {
+            let mut b = head.clone();
+            // The encoder takes three weights or more.
+            let n = 3 + round % 100;
+            let want = if round % 2 == 0 {
+                // Weights 1 to 11, each from a state of 6 bits; a 0 now and then.
+                let w: Vec<u8> = (0..n)
+                    .map(|_| match next() % 16 {
+                        0 => 0,
+                        _ => 1 + (next() % 11) as u8,
+                    })
+                    .collect();
+                b.extend_from_slice(&fse::compress_using_ctable(&w, &ct).unwrap());
+                Some(w)
+            } else {
+                for _ in 0..n {
+                    b.push((next() >> 32) as u8);
                 }
                 *b.last_mut().unwrap() |= 1;
-                let mut buf = [0u8; 256];
-                let fast = fse::decompress_weights_into(&mut buf, &b, 255);
-                let slow = fse::decompress_weights(&b, 255);
-                assert_eq!(fast.is_ok(), slow.is_ok(), "round {round}");
-                if let (Ok((n, _)), Ok((w, _))) = (fast, slow) {
-                    assert_eq!(&buf[..n], &w[..], "round {round}");
-                    good += 1;
-                }
+                None
+            };
+            let mut buf = [0u8; 256];
+            let fast = fse::decompress_weights_into(&mut buf, &b, 255);
+            let slow = fse::decompress_weights(&b, 255);
+            assert_eq!(fast.is_ok(), slow.is_ok(), "round {round}");
+            if let (Ok((n, _)), Ok((w, _))) = (fast, slow) {
+                assert_eq!(&buf[..n], &w[..], "round {round}");
+                good += 1;
+            }
+            if let Some(w) = want {
+                assert_eq!(fast.map(|(n, _)| &buf[..n]), Ok(&w[..]), "round {round}");
+                runs += usize::from(w.windows(8).any(|r| r.iter().all(|&v| v != 0)));
             }
         }
-        assert!(good > rounds, "{good}");
+        assert!(
+            good > rounds / 2 && runs > rounds / 4,
+            "{good} decoded, {runs} with 48 bits"
+        );
     }
 
     /// `read_tree_tables` (one weight parse, both tables) must equal the
