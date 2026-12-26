@@ -97,9 +97,24 @@ rusty_zstd = { version = "0.5", default-features = false, features = ["alloc", "
 | `esp32-iram-small` | the five largest level 1 functions | about 36 KB |
 | `esp32-iram` | the level 1-3 compression path | about 75 KB |
 
-Sizes are from a firmware built with `opt-level = "s"` and fat LTO. The features
-are off by default because instruction RAM is small and WiFi uses much of
-it: a firmware that runs out no longer links. They need `esp-hal`, whose linker
+Sizes are from a firmware built with `opt-level = "s"` and fat LTO.
+[@rickeyski](https://github.com/rickeyski) timed 0.5.8 with each feature on a
+classic ESP32 at 240 MHz. Times faster than the same version run from flash,
+median of 8 function orders:
+
+| Message | `esp32-iram-small` L1 | `esp32-iram-small` L3 | `esp32-iram` L1 | `esp32-iram` L3 |
+|---|---|---|---|---|
+| 100 B | 2.1x | 1.9x | 3.4x | 3.4x |
+| 256 B | 2.0x | 1.7x | 3.8x | 3.8x |
+| 1 KiB | 1.7x | 1.5x | 2.9x | 2.8x |
+| 4 KiB | 1.3x | 1.2x | 1.8x | 1.8x |
+
+What stays in flash still depends on how the linker orders it. With
+`esp32-iram-small` that can decide much of the gain, so measure your own
+firmware ([full results](https://github.com/Remade-With-Rust/rusty_zstd/issues/62)).
+
+The features are off by default because instruction RAM is small and WiFi uses
+much of it: a firmware that runs out no longer links. They need `esp-hal`, whose linker
 script provides the `.rwtext` section, and do nothing on other architectures or
 under ESP-IDF.
 

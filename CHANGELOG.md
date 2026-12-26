@@ -6,6 +6,13 @@ based on [Keep a Changelog](https://keepachangelog.com/); this project uses
 
 ## [Unreleased]
 
+### Released -- 0.5.9 (2026-12-26): less work per message on the ESP32, three pull requests by @rickeyski (#64-#66)
+
+- The predefined sequence tables are built at compile time, so `no_std` builds no longer
+  rebuild them for every block (#65). The last block skips statistics for a next one (#64).
+  32-bit chips get a smaller checksum loop (#66). Compressed output is unchanged.
+- The `esp32-iram` features are now timed on a board: 1.8 to 3.8 times faster (#62).
+
 ### Released -- 0.5.8 (2026-12-26): a table fix and an ESP32 option, both from @rickeyski (#63, #62)
 
 - A normalised table is always filled exactly. Before, a rare shape was over-filled: the

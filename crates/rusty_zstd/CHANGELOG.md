@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.9](https://github.com/Remade-With-Rust/rusty_zstd/compare/rusty_zstd-v0.5.8...rusty_zstd-v0.5.9) - 2026-12-26
+
+Three pull requests by [@rickeyski](https://github.com/rickeyski) (#64 to #66), who also timed
+the ESP32 features of 0.5.8 on a board (#62). Thank you.
+Compressed bytes are the same as 0.5.8 on all 50,000 inputs of our comparison, 10,000 of them
+through a build without `std`.
+
+The ESP32 times below are @rickeyski's, on a classic ESP32 at 240 MHz, for messages of 100 B
+to 4 KiB at levels 1 and 3. Each is one change against 0.5.8, run from flash.
+
+### Performance
+
+- *(fse)* the three predefined encode tables are compile-time statics (#65). Builds without
+  `std` rebuilt them for every block. Heap calls per message there go from 7.7-19 to 5.6-13.
+  On the ESP32, up to 8% less time up to 1 KiB, and 0.5% more at 4 KiB
+- *(encode)* a frame's last block skips the statistics that only steer the next block (#64).
+  On the ESP32, 2% to 8% less time
+- *(xxh64)* 32-bit chips use the compact checksum loop, 1.6 KB less code on the ESP32 (#66).
+  There, 3% to 9% less time from 256 B up. 64-bit targets and WebAssembly keep the unrolled
+  loop
+
+On x86-64 with `std` these change little: 9 to 133 fewer instructions per message (at most
+0.4%).
+
+### Documentation
+
+- `esp32-iram` and `esp32-iram-small` have board timings in the README (#62)
+
 ## [0.5.8](https://github.com/Remade-With-Rust/rusty_zstd/compare/rusty_zstd-v0.5.7...rusty_zstd-v0.5.8) - 2026-12-26
 
 A fix and an idea by [@rickeyski](https://github.com/rickeyski) (#63, #62). Thank you.
