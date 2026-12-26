@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.8](https://github.com/Remade-With-Rust/rusty_zstd/compare/rusty_zstd-v0.5.7...rusty_zstd-v0.5.8) - 2026-12-26
+
+A fix and an idea by [@rickeyski](https://github.com/rickeyski) (#63, #62). Thank you.
+Compressed bytes are the same as 0.5.7 on all 60,000 inputs of our comparison.
+
+### Fixed
+
+- *(fse)* normalised counts always fill the table exactly (#63). A few common symbols over
+  many rare ones could come out with more slots than the table has, for example 33 of 32.
+  The encoder then dropped that table and used a costlier one; the frame stayed valid. With
+  an offset code of 29 or more, which needs a window over 512 MiB, there is no other
+  choice, and `compress` returned `Err(Corruption)` on valid input. The surplus now comes
+  from the symbols that lose the fewest bits by it
+
+### Added
+
+- **`esp32-iram-small` and `esp32-iram`**, off by default: run the level 1, or level 1 to 3,
+  compression path from instruction RAM on bare-metal Xtensa with `esp-hal` (#62). They take
+  about 36 KB or 75 KB of it in a firmware built with LTO, and do nothing on other targets.
+  @rickeyski measured small messages 2 to 4 times faster on a classic ESP32 with a linker
+  script that moves nearly the same functions. **We have not timed these features on a
+  board yet**; reports are welcome in #62
+
+### Tests
+
+- flat distributions over rare symbols at every table size the encoder uses, the forced
+  offset table, and the all-"less than 1" table, alone and in a dictionary (#63)
+
 ## [0.5.7](https://github.com/Remade-With-Rust/rusty_zstd/compare/rusty_zstd-v0.5.6...rusty_zstd-v0.5.7) - 2026-12-25
 
 Small messages compress up to twice as fast. Four pull requests by

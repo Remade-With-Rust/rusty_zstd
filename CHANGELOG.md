@@ -6,6 +6,13 @@ based on [Keep a Changelog](https://keepachangelog.com/); this project uses
 
 ## [Unreleased]
 
+### Released -- 0.5.8 (2026-12-26): a table fix and an ESP32 option, both from @rickeyski (#63, #62)
+
+- A normalised table is always filled exactly. Before, a rare shape was over-filled: the
+  encoder fell back to a costlier table, or, with windows over 512 MiB, returned an error.
+- `esp32-iram-small` and `esp32-iram`, off by default, run compression from the ESP32's
+  instruction RAM. Not timed on a board by us yet.
+
 ### Released -- 0.5.7 (2026-12-25): small messages, with four pull requests by @rickeyski (#58-#61)
 
 - Messages up to 1 KiB compress in 38% to 50% fewer cycles, 15% to 17% fewer at 4 KiB. Up to

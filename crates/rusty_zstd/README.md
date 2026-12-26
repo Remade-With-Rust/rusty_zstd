@@ -94,10 +94,11 @@ rusty_zstd = { version = "0.5", default-features = false, features = ["alloc", "
 
 | Feature | Moves | Instruction RAM |
 |---|---|---|
-| `esp32-iram-small` | the five largest level 1 functions | about 28 KB, more with LTO |
-| `esp32-iram` | the level 1-3 compression path | about 84 KB, more with LTO |
+| `esp32-iram-small` | the five largest level 1 functions | about 36 KB |
+| `esp32-iram` | the level 1-3 compression path | about 75 KB |
 
-They are off by default because instruction RAM is small and WiFi uses much of
+Sizes are from a firmware built with `opt-level = "s"` and fat LTO. The features
+are off by default because instruction RAM is small and WiFi uses much of
 it: a firmware that runs out no longer links. They need `esp-hal`, whose linker
 script provides the `.rwtext` section, and do nothing on other architectures or
 under ESP-IDF.
