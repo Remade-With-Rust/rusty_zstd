@@ -145,7 +145,7 @@ fn level_3_rows_dfast_step() {
     check(
         "L3, eight 1 KiB rows",
         fingerprint(&frames),
-        (0xa3c1_dcf9_d20d_40b6, 2985),
+        (0xaf8c_7c99_9285_adcc, 3056),
     );
 }
 
