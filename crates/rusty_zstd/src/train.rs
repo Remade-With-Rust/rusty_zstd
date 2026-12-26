@@ -943,4 +943,37 @@ mod tests {
             assert!(bytes.len() <= 300);
         }
     }
+
+    /// A dictionary may describe every offset code as "less than 1": 32 of
+    /// them at log 5 fill the table exactly. libzstd 1.6.0 loads such a
+    /// dictionary and compresses with it, so `from_bytes` must too, and a
+    /// sum check on table descriptions has to count each "-1" as one slot.
+    #[test]
+    fn dictionary_with_all_offsets_less_than_one_loads() {
+        let owned = samples();
+        let refs: Vec<&[u8]> = owned.iter().map(|s| s.as_slice()).collect();
+        let trained = train(
+            &refs,
+            TrainOptions {
+                max_dict: 2048,
+                ..TrainOptions::fastcover()
+            },
+        )
+        .expect("train");
+        // Magic and ID, the Huffman description, then the Offset table's.
+        let (_, _, huff_len) = crate::huffman::read_tree_tables(&trained[8..]).expect("huffman");
+        let of_at = 8 + huff_len;
+        let (_, _, of_len) =
+            crate::fse::read_ncount_ctable(&trained[of_at..], 31, 8).expect("offsets");
+        let mut bytes = trained[..of_at].to_vec();
+        bytes.extend_from_slice(&crate::fse::write_ncount(&[-1i16; 32], 5).expect("all -1"));
+        bytes.extend_from_slice(&trained[of_at + of_len..]);
+        let dict = Dictionary::from_bytes(&bytes).expect("parse");
+        let src = &owned[0];
+        let zst = compress_using_dict(src, &dict, 3).expect("compress dict");
+        assert_eq!(
+            decompress_using_dict(&zst, &dict).expect("decompress dict"),
+            *src
+        );
+    }
 }

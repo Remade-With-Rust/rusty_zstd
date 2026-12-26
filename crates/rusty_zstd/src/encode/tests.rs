@@ -2132,3 +2132,32 @@ fn few_sequences_take_the_predefined_table() {
     let prev = fse::FseCTable::from_norm(&norm[..n], log).unwrap();
     assert_eq!(pick(ll, 6, 40, Some(&prev), false, false), 3);
 }
+
+/// NZ: a block whose largest offset code is 29 or more cannot use the
+/// predefined table, so its Offset table is forced Compressed. With many rare
+/// codes under a flat top (`[8 x 10, 1 x 20]`, log 6) the normaliser used to
+/// over-fill that table (66 slots of 64), so `select_seq_table`, and with it
+/// `compress()`, returned `Err(Corruption)` on valid input.
+#[test]
+fn forced_offset_table_with_many_rare_codes() {
+    let mut of_count = [0u32; 32];
+    of_count[..10].fill(8);
+    of_count[10..30].fill(1);
+    for use_low in [false, true] {
+        let (mode, _table, hdr) = select_seq_table(
+            &of_count,
+            32,
+            8,
+            &fse::DEFAULT_OF_NORM,
+            5,
+            None,
+            use_low,
+            true,
+            29,
+        )
+        .expect("forced Compressed");
+        assert_eq!(mode, 2);
+        let (table, used) = fse::read_ncount(&hdr, 31, 8).expect("description parses");
+        assert_eq!((table.accuracy_log, used), (6, hdr.len()));
+    }
+}
