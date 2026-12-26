@@ -4,6 +4,8 @@ use crate::bit::BitRev;
 use crate::error::Error;
 
 #[cfg(feature = "alloc")]
+use alloc::borrow::Cow;
+#[cfg(feature = "alloc")]
 use alloc::vec;
 #[cfg(feature = "alloc")]
 use alloc::vec::Vec;
@@ -703,9 +705,9 @@ pub(crate) const DEFAULT_OF_NORM: [i16; 29] = [
 /// Predefined mode rebuilt these from `DEFAULT_*_NORM` on every block that
 /// chose it -- an RFC constant recomputed per call, which on small frames
 /// (where predefined mode is the norm) was ~22% of decoding a 256-byte row:
-/// `default_ll` + `default_ml` + `default_of`, ~8K Ir per frame. The encoder
-/// already caches its side (`default_ctable_cached`); this is the decoder's
-/// half, and `const` makes it free on every target, `no_std` included.
+/// `default_ll` + `default_ml` + `default_of`, ~8K Ir per frame. The encoder's
+/// side is `default_ctable`; this is the decoder's half, and `const` makes it
+/// free on every target, `no_std` included.
 /// `default_ll`/`_ml`/`_of` (the runtime build) stay as the test oracle.
 pub(crate) static PREDEF_LL: [FseEntry; 64] = predefined_table(&DEFAULT_LL_NORM, 6, Kind::LitLen);
 pub(crate) static PREDEF_ML: [FseEntry; 64] = predefined_table(&DEFAULT_ML_NORM, 6, Kind::MatchLen);
@@ -792,12 +794,17 @@ struct FseCDelta {
 crate::scratch::pool_slot!(SC_NORM: i16);
 
 /// FSE encode table (`FSE_buildCTable_wksp`).
+///
+/// The buffers are `Cow` so the three predefined tables can be compile-time
+/// statics ([`default_ctable`]) in every build, `no_std` included; a table
+/// built at run time owns its buffers, and cloning a static one copies two
+/// references.
 #[cfg(feature = "alloc")]
 #[derive(Clone, Debug)]
 pub(crate) struct FseCTable {
     table_log: u8,
-    state_table: Vec<u16>,
-    delta: Vec<FseCDelta>,
+    state_table: Cow<'static, [u16]>,
+    delta: Cow<'static, [FseCDelta]>,
 }
 
 /// ALLOC-9: a bounded free list for `FseCTable`'s two owned buffers.
@@ -878,8 +885,12 @@ mod ct_pool {
 #[cfg(all(feature = "std", feature = "alloc"))]
 impl Drop for FseCTable {
     fn drop(&mut self) {
-        ct_pool::give_state(core::mem::take(&mut self.state_table));
-        ct_pool::give_delta(core::mem::take(&mut self.delta));
+        if let Cow::Owned(v) = core::mem::take(&mut self.state_table) {
+            ct_pool::give_state(v);
+        }
+        if let Cow::Owned(v) = core::mem::take(&mut self.delta) {
+            ct_pool::give_delta(v);
+        }
     }
 }
 
@@ -1076,8 +1087,8 @@ impl FseCTable {
         fill_ctable::<512, 258>(norm, table_log, &mut state_table, &mut delta)?;
         Ok(Self {
             table_log,
-            state_table,
-            delta,
+            state_table: Cow::Owned(state_table),
+            delta: Cow::Owned(delta),
         })
     }
 
@@ -1100,8 +1111,8 @@ impl FseCTable {
         }
         Self {
             table_log: 0,
-            state_table,
-            delta,
+            state_table: Cow::Owned(state_table),
+            delta: Cow::Owned(delta),
         }
     }
 
@@ -1162,7 +1173,16 @@ impl FseCTable {
     /// symbols' worth per sequence, each with its own bounds test. `None`
     /// only for a table this module did not build (both constructors make
     /// `delta` at least `SEQ_DELTA_LEN` long and `state_table` non-empty).
-    #[inline(always)]
+    ///
+    /// Outlined: it runs three times a block, and inlined, its `Cow` reads
+    /// shifted the register allocation of `encode_seq_bits`'s loop by one
+    /// stack reload per sequence (x86, +0.1% instructions at 4 KiB).
+    #[inline(never)]
+    #[cfg_attr(
+        all(feature = "esp32-iram", target_arch = "xtensa", target_os = "none"),
+        allow(unsafe_code),
+        link_section = ".rwtext.rusty_zstd.seq_enc"
+    )]
     pub(crate) fn seq_enc(&self) -> Option<FseSeqEnc<'_>> {
         if self.state_table.is_empty() {
             return None;
@@ -1239,7 +1259,7 @@ pub(crate) fn default_of_ctable() -> Result<FseCTable, Error> {
     FseCTable::from_norm(&DEFAULT_OF_NORM, 5)
 }
 
-/// The three RFC-constant default ctables, built ONCE per process.
+/// The three RFC-constant default ctables, as compile-time statics.
 ///
 /// N9 (inline-execution): `select_seq_table` rebuilt one of these on EVERY call
 /// -- three heap allocations, a cumul pass, the serial spread loop, a scatter
@@ -1252,6 +1272,13 @@ pub(crate) fn default_of_ctable() -> Result<FseCTable, Error> {
 /// correct and tested -- marked `#[allow(dead_code)]` and called only from
 /// tests, while the shipping path rebuilt the same tables by hand.
 ///
+/// The N9 fix cached them in `OnceLock`s, which exist only with `std`: a
+/// `no_std` build still rebuilt them, and cloned them, for every block -- on
+/// a one-block message most of its heap calls. Built by [`predefined_ctable`]
+/// at compile time instead, they are shared by every build and cost nothing at
+/// run time; `predefined_ctables_match_the_runtime_build` checks them against
+/// [`FseCTable::from_norm`] entry for entry.
+///
 /// Returns `None` for any norm that is not one of the three, so the caller
 /// keeps its existing build path and this can never change a result.
 ///
@@ -1263,33 +1290,141 @@ pub(crate) fn default_of_ctable() -> Result<FseCTable, Error> {
 /// address and `ptr::eq` never matches. The rebuild count did not move.
 ///
 /// So match on `(len, log)`, which is unique across the three today, and then
-/// confirm the CONTENT before handing back a cached table. The compare is 58-106
-/// bytes against three heap allocations plus a spread, a scatter and a delta
-/// build -- and it is what makes a future fourth table with the same shape
+/// confirm the CONTENT before handing back the table. The compare is 58-106
+/// bytes -- and it is what makes a future fourth table with the same shape
 /// impossible to bind to the wrong slot. A wrong ctable is a wrong bitstream,
 /// not a crash, so this is checked at runtime and not merely asserted.
-#[cfg(all(feature = "std", feature = "alloc"))]
-pub(crate) fn default_ctable_cached(norm: &[i16], log: u8) -> Option<&'static FseCTable> {
-    use std::sync::OnceLock;
-    static LL: OnceLock<FseCTable> = OnceLock::new();
-    static ML: OnceLock<FseCTable> = OnceLock::new();
-    static OF: OnceLock<FseCTable> = OnceLock::new();
-    let (slot, expect): (&'static OnceLock<FseCTable>, &[i16]) = match (norm.len(), log) {
-        (36, 6) => (&LL, &DEFAULT_LL_NORM),
-        (53, 6) => (&ML, &DEFAULT_ML_NORM),
-        (29, 5) => (&OF, &DEFAULT_OF_NORM),
+///
+/// Outlined, as the `OnceLock` lookup it replaces was: inlined, its compare
+/// grew `select_seq_table` enough to push `norm_bit_cost` out of line.
+#[cfg(feature = "alloc")]
+#[inline(never)]
+#[cfg_attr(
+    all(feature = "esp32-iram", target_arch = "xtensa", target_os = "none"),
+    allow(unsafe_code),
+    link_section = ".rwtext.rusty_zstd.default_ctable"
+)]
+pub(crate) fn default_ctable(norm: &[i16], log: u8) -> Option<&'static FseCTable> {
+    let (table, expect): (&'static FseCTable, &[i16]) = match (norm.len(), log) {
+        (36, 6) => (&DEFAULT_LL_CTABLE, &DEFAULT_LL_NORM),
+        (53, 6) => (&DEFAULT_ML_CTABLE, &DEFAULT_ML_NORM),
+        (29, 5) => (&DEFAULT_OF_CTABLE, &DEFAULT_OF_NORM),
         _ => return None,
     };
     if norm != expect {
         return None;
     }
-    if let Some(t) = slot.get() {
-        return Some(t);
+    Some(table)
+}
+
+#[cfg(feature = "alloc")]
+static DEFAULT_LL_CTABLE: FseCTable = FseCTable {
+    table_log: 6,
+    state_table: Cow::Borrowed(&PREDEF_LL_C.0),
+    delta: Cow::Borrowed(&PREDEF_LL_C.1),
+};
+#[cfg(feature = "alloc")]
+static DEFAULT_ML_CTABLE: FseCTable = FseCTable {
+    table_log: 6,
+    state_table: Cow::Borrowed(&PREDEF_ML_C.0),
+    delta: Cow::Borrowed(&PREDEF_ML_C.1),
+};
+#[cfg(feature = "alloc")]
+static DEFAULT_OF_CTABLE: FseCTable = FseCTable {
+    table_log: 5,
+    state_table: Cow::Borrowed(&PREDEF_OF_C.0),
+    delta: Cow::Borrowed(&PREDEF_OF_C.1),
+};
+#[cfg(feature = "alloc")]
+static PREDEF_LL_C: ([u16; 64], [FseCDelta; SEQ_DELTA_LEN]) =
+    predefined_ctable(&DEFAULT_LL_NORM, 6);
+#[cfg(feature = "alloc")]
+static PREDEF_ML_C: ([u16; 64], [FseCDelta; SEQ_DELTA_LEN]) =
+    predefined_ctable(&DEFAULT_ML_NORM, 6);
+#[cfg(feature = "alloc")]
+static PREDEF_OF_C: ([u16; 32], [FseCDelta; SEQ_DELTA_LEN]) =
+    predefined_ctable(&DEFAULT_OF_NORM, 5);
+
+/// [`fill_ctable`] for a predefined distribution, evaluated at compile time:
+/// the same cumulative counts, `-1` symbols from the top down, spread, state
+/// scatter and per-symbol deltas, written with `while` loops so it is a
+/// `const fn`. A norm it cannot build is a compile error, not a wrong table.
+#[cfg(feature = "alloc")]
+const fn predefined_ctable<const N: usize>(
+    norm: &[i16],
+    log: u8,
+) -> ([u16; N], [FseCDelta; SEQ_DELTA_LEN]) {
+    assert!(N == 1 << log && norm.len() < SEQ_DELTA_LEN);
+    let n = norm.len();
+    let mut sym = [0u8; N];
+    let mut cumul = [0u16; SEQ_DELTA_LEN + 1];
+    let mut high = N - 1;
+    let mut s = 0;
+    while s < n {
+        if norm[s] == -1 {
+            cumul[s + 1] = cumul[s] + 1;
+            sym[high] = s as u8;
+            high -= 1;
+        } else {
+            assert!(norm[s] >= 0);
+            cumul[s + 1] = cumul[s] + norm[s] as u16;
+        }
+        s += 1;
     }
-    // Build outside the lock. A race just builds twice and discards one, which
-    // is harmless: the result is a pure function of two constants.
-    let built = FseCTable::from_norm(norm, log).ok()?;
-    Some(slot.get_or_init(|| built))
+    cumul[n] = (N + 1) as u16;
+    let mask = N - 1;
+    let step = (N >> 1) + (N >> 3) + 3;
+    let mut pos = 0;
+    s = 0;
+    while s < n {
+        let mut k = 0;
+        while k < norm[s] {
+            sym[pos] = s as u8;
+            pos = (pos + step) & mask;
+            while pos > high {
+                pos = (pos + step) & mask;
+            }
+            k += 1;
+        }
+        s += 1;
+    }
+    let mut states = [0u16; N];
+    let mut u = 0;
+    while u < N {
+        let c = sym[u] as usize;
+        states[cumul[c] as usize] = (N + u) as u16;
+        cumul[c] += 1;
+        u += 1;
+    }
+    let log = log as u32;
+    let absent = FseCDelta {
+        nb: ((log + 1) << 16) - (1 << log),
+        find: 0,
+    };
+    let mut delta = [absent; SEQ_DELTA_LEN];
+    let mut total: u32 = 0;
+    s = 0;
+    while s < n {
+        let nv = norm[s];
+        if nv == -1 || nv == 1 {
+            delta[s] = FseCDelta {
+                nb: (log << 16) - (1 << log),
+                find: total as i32 - 1,
+            };
+            total += 1;
+        } else if nv > 1 {
+            let freq = nv as u32;
+            let hb = 31 - (freq - 1).leading_zeros();
+            let max_bits_out = log - hb;
+            delta[s] = FseCDelta {
+                nb: (max_bits_out << 16).wrapping_sub(freq << max_bits_out),
+                find: total as i32 - freq as i32,
+            };
+            total += freq;
+        }
+        s += 1;
+    }
+    (states, delta)
 }
 
 /// FSE_optimalTableLog (minus=2).
@@ -2618,6 +2753,34 @@ mod tests {
                 ct.table_log
             );
         }
+    }
+
+    #[test]
+    fn predefined_ctables_match_the_runtime_build() {
+        for (norm, log) in [
+            (&DEFAULT_LL_NORM[..], 6),
+            (&DEFAULT_ML_NORM[..], 6),
+            (&DEFAULT_OF_NORM[..], 5),
+        ] {
+            let built = FseCTable::from_norm(norm, log).unwrap();
+            let fixed = default_ctable(norm, log).unwrap();
+            assert_eq!(fixed.table_log, built.table_log);
+            assert_eq!(&*fixed.state_table, &*built.state_table, "log {log}");
+            assert_eq!(fixed.delta.len(), built.delta.len());
+            for (s, (a, b)) in fixed.delta.iter().zip(built.delta.iter()).enumerate() {
+                assert_eq!((a.nb, a.find), (b.nb, b.find), "log {log} symbol {s}");
+            }
+            // Cloning a static table shares it rather than allocating.
+            let c = fixed.clone();
+            assert!(matches!(c.state_table, Cow::Borrowed(_)));
+            assert!(matches!(c.delta, Cow::Borrowed(_)));
+        }
+        // Any other norm of the same shape is refused, so the caller builds it.
+        let mut other = DEFAULT_LL_NORM;
+        other[0] -= 1;
+        other[1] += 1;
+        assert!(default_ctable(&other, 6).is_none());
+        assert!(default_ctable(&DEFAULT_LL_NORM, 5).is_none());
     }
 
     #[test]

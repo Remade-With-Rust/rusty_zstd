@@ -1582,10 +1582,7 @@ pub(crate) fn select_seq_table<'a>(
     // N9: hand out the process-constant table by reference. Only the losing
     // path below needs to own it, and Predefined winning is the minority case.
     let basic_owned;
-    #[cfg(all(feature = "std", feature = "alloc"))]
-    let cached = fse::default_ctable_cached(default_norm, default_log);
-    #[cfg(not(all(feature = "std", feature = "alloc")))]
-    let cached: Option<&fse::FseCTable> = None;
+    let cached = fse::default_ctable(default_norm, default_log);
     let basic: &fse::FseCTable = match cached {
         Some(t) => t,
         None => {
