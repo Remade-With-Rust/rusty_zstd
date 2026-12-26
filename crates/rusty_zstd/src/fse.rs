@@ -1413,9 +1413,10 @@ pub(crate) fn normalize_count_into(
     Ok(())
 }
 
-/// `normalize_count`'s fallback, for when correcting the largest symbol alone
-/// would take too much from it: scale every count by the table size, with a
-/// floor of one slot, and let the largest symbol absorb the difference.
+/// `normalize_count_into`'s fallback, for when correcting the largest symbol
+/// alone would take too much from it: scale every count by the table size,
+/// with a floor of one slot, and let the largest symbol absorb the
+/// difference.
 ///
 /// When the floors claim more slots than the largest symbol holds (a flat
 /// top of common symbols over many rare ones, e.g. `[8 x 7, 1 x 8]` at log 5
@@ -1457,7 +1458,9 @@ fn normalize_by_table_size(
             surplus = -leftover;
         }
     }
-    take_back_slots(norm, count, surplus)?;
+    if surplus > 0 {
+        take_back_slots(norm, count, surplus)?;
+    }
     debug_assert_eq!(norm_slots(norm), 1 << table_log);
     Ok(())
 }
@@ -2828,7 +2831,6 @@ mod tests {
         }
         assert!(checked > 3000 && refused > 1000, "{checked} {refused}");
     }
-
     /// NZ: `[8 x 7, 1 x 8]` (64 sequences, so log 5) used to normalise to
     /// `[1, 4 x 6, 1 x 8]`, 33 slots of 32. The fallback's floors of one slot
     /// asked for 36, and the largest symbol had only 3 to give back.
@@ -2842,12 +2844,14 @@ mod tests {
         let log = optimal_table_log(9, total as usize, count.len() - 1);
         assert_eq!((total, log), (64, 5));
         for use_low in [false, true] {
-            let norm = normalize_count(&count, log, total, use_low).expect("normalise");
+            let mut buf = [0i16; 64];
+            let norm = &mut buf[..count.len()];
+            normalize_count_into(&count, log, total, use_low, norm).expect("normalise");
             assert_eq!(norm[..], [3, 3, 3, 3, 4, 4, 4, 1, 1, 1, 1, 1, 1, 1, 1]);
-            let hdr = write_ncount(&norm, log).expect("header");
+            let hdr = write_ncount(norm, log).expect("header");
             let (table, used) = read_ncount(&hdr, 35, 9).expect("description parses");
             assert_eq!((table.accuracy_log, used), (5, hdr.len()));
-            FseCTable::from_norm(&norm, log).expect("table");
+            FseCTable::from_norm(norm, log).expect("table");
         }
     }
 
@@ -2882,13 +2886,15 @@ mod tests {
                             let t: u32 = count.iter().sum();
                             let log = optimal_table_log(max_log, t as usize, last);
                             for use_low in [false, true] {
-                                let norm =
-                                    normalize_count(count, log, t, use_low).expect("feasible");
-                                assert_eq!(norm_slots(&norm), 1 << log, "{count:?} log {log}");
+                                let mut buf = [0i16; 64];
+                                let norm = &mut buf[..count.len()];
+                                normalize_count_into(count, log, t, use_low, norm)
+                                    .expect("feasible");
+                                assert_eq!(norm_slots(norm), 1 << log, "{count:?} log {log}");
                                 for (&c, &n) in count.iter().zip(norm.iter()) {
                                     assert_eq!(c == 0, n == 0, "{count:?} log {log}");
                                 }
-                                FseCTable::from_norm(&norm, log).expect("table");
+                                FseCTable::from_norm(norm, log).expect("table");
                                 checked += 1;
                             }
                         }
