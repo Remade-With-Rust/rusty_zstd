@@ -463,13 +463,25 @@ fn stripes_scalar(input: &[u8], v: &mut [u64; 4]) -> usize {
     let len = input.len();
     // Slice a proven 128-byte window so LLVM drops per-load bounds checks
     // (the unrolled index loop emitted 16 cmp+ja per stripe).
-    let n128 = (len / 128) * 128;
-    for chunk in input[..n128].chunks_exact(128) {
-        stripe(v, chunk, 0);
-        stripe(v, chunk, 32);
-        stripe(v, chunk, 64);
-        stripe(v, chunk, 96);
-    }
+    //
+    // Unrolled only on 64-bit targets. On a 32-bit core each stripe's 64-bit
+    // multiplies expand to long sequences, so the four copies cost about 2 KB
+    // of code. Where that code runs from a small flash cache (the classic
+    // ESP32: ~20 KB effective, ~4 us a miss) the footprint costs more than the
+    // loop overhead it saves. Same arithmetic in the same order either way.
+    #[cfg(target_pointer_width = "64")]
+    let n128 = {
+        let n128 = (len / 128) * 128;
+        for chunk in input[..n128].chunks_exact(128) {
+            stripe(v, chunk, 0);
+            stripe(v, chunk, 32);
+            stripe(v, chunk, 64);
+            stripe(v, chunk, 96);
+        }
+        n128
+    };
+    #[cfg(not(target_pointer_width = "64"))]
+    let n128 = 0;
     let n32 = (len / 32) * 32;
     for chunk in input[n128..n32].chunks_exact(32) {
         stripe(v, chunk, 0);
