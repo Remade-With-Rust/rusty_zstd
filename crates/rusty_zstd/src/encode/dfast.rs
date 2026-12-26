@@ -163,88 +163,91 @@ pub(crate) fn dfast_finder_epilogue(
     hits: u64,
 ) {
     const COUNT: bool = cfg!(feature = "profile");
-    tables.rep_yield = if seqs.is_empty() {
-        1.0
-    } else {
-        (rep_hits as f32 / seqs.len() as f32).max(tables.rep_yield * rep_decay())
-    };
-    tables.rep_probe = if tables.rep_probe == 0 {
-        REP_PROBE_PERIOD
-    } else {
-        tables.rep_probe - 1
-    };
-    // Optimistic when the probe never fired, so a quiet block cannot latch it
-    // off permanently; otherwise the measured hit share, floored at half the
-    // previous value so one bad block does not kill it outright.
-    // GATE 8 signal: share of speculated loads that were actually CONSUMED. A
-    // speculation is discarded whenever the position ends in a match or a rep
-    // hit, so match-dense content pays for loads it never uses.
-    // T2: these three are DIAGNOSTICS, and leaving them ungated kept `mm_total`
-    // live across the whole search loop for no shipping purpose. The gate signal
-    // below is computed from `spec_used`/`spec_made` directly, not from the
-    // atomics, so gating the atomics costs no dispatch anything. The `nl_probes`
-    // block immediately after this one was already gated exactly this way.
-    //
-    // The DFast hot loop is only 151 instructions but carries 27 stack reloads,
-    // 23 of them loop-invariant across 12 slots -- it is short of registers, and
-    // what it is spending them on is the gates' own telemetry.
-    // Attribute only when the pipeline actually RAN: a block that speculated
-    // nothing measures nothing, and scoring it 1.0 would make the gate
-    // oscillate on/off every block. EWMA for the same reason Gate 6 needs one --
-    // one cold or atypical block must not decide the whole frame.
-    if dpipe && spec_made > 0 {
-        let now = spec_used as f32 / spec_made as f32;
-        tables.dfast_spec_yield = 0.75 * tables.dfast_spec_yield + 0.25 * now;
-    }
-    // Periodic re-probe, so a block that scores low cannot latch the gate shut
-    // for the rest of the frame. This epilogue always runs (the only early
-    // return is the empty-block case), unlike `find_fast`'s, where putting the
-    // tick in the tail is exactly what latched Gate 6.
-    tables.dfast_probe = if tables.dfast_probe == 0 {
-        DFAST_PROBE_PERIOD
-    } else {
-        tables.dfast_probe - 1
-    };
-    // The mean-ml EWMA below is the SHIPPING consumer of this sum; the atomic
-    // publishes are gate-harness diagnostics (`take_dfast_match_stats`,
-    // `take_dfast_rep_blocks`) and shipped as EIGHT lock-prefixed RMWs plus a
-    // SECOND O(nseq) walk per block. Sum once, publish under `profile` only.
-    let mb: u64 = if tables.frame_ends && !COUNT {
-        0
-    } else {
-        seqs.iter().map(|q| q.matchlen as u64).sum()
-    };
-    {
-        let now = if seqs.is_empty() {
-            0.0
+    // Every statistic below feeds only the NEXT block's gates (and the
+    // `profile` taps), so a one-shot frame's last block skips them all: the
+    // match-length walk and the float updates, each division a library call on
+    // a core without a hardware divider.
+    if !tables.frame_ends || COUNT {
+        tables.rep_yield = if seqs.is_empty() {
+            1.0
         } else {
-            mb as f32 / seqs.len() as f32
+            (rep_hits as f32 / seqs.len() as f32).max(tables.rep_yield * rep_decay())
         };
-        tables.dfast_mean_ml = if tables.dfast_mean_ml == 0.0 && now == 0.0 {
-            0.0
+        tables.rep_probe = if tables.rep_probe == 0 {
+            REP_PROBE_PERIOD
         } else {
-            0.75 * tables.dfast_mean_ml + 0.25 * now
+            tables.rep_probe - 1
+        };
+        // Optimistic when the probe never fired, so a quiet block cannot latch it
+        // off permanently; otherwise the measured hit share, floored at half the
+        // previous value so one bad block does not kill it outright.
+        // GATE 8 signal: share of speculated loads that were actually CONSUMED. A
+        // speculation is discarded whenever the position ends in a match or a rep
+        // hit, so match-dense content pays for loads it never uses.
+        // T2: these three are DIAGNOSTICS, and leaving them ungated kept `mm_total`
+        // live across the whole search loop for no shipping purpose. The gate signal
+        // below is computed from `spec_used`/`spec_made` directly, not from the
+        // atomics, so gating the atomics costs no dispatch anything. The `nl_probes`
+        // block immediately after this one was already gated exactly this way.
+        //
+        // The DFast hot loop is only 151 instructions but carries 27 stack reloads,
+        // 23 of them loop-invariant across 12 slots -- it is short of registers, and
+        // what it is spending them on is the gates' own telemetry.
+        // Attribute only when the pipeline actually RAN: a block that speculated
+        // nothing measures nothing, and scoring it 1.0 would make the gate
+        // oscillate on/off every block. EWMA for the same reason Gate 6 needs one --
+        // one cold or atypical block must not decide the whole frame.
+        if dpipe && spec_made > 0 {
+            let now = spec_used as f32 / spec_made as f32;
+            tables.dfast_spec_yield = 0.75 * tables.dfast_spec_yield + 0.25 * now;
+        }
+        // Periodic re-probe, so a block that scores low cannot latch the gate shut
+        // for the rest of the frame. This epilogue always runs (the only early
+        // return is the empty-block case), unlike `find_fast`'s, where putting the
+        // tick in the tail is exactly what latched Gate 6.
+        tables.dfast_probe = if tables.dfast_probe == 0 {
+            DFAST_PROBE_PERIOD
+        } else {
+            tables.dfast_probe - 1
+        };
+        // The mean-ml EWMA below is the SHIPPING consumer of this sum; the atomic
+        // publishes are gate-harness diagnostics (`take_dfast_match_stats`,
+        // `take_dfast_rep_blocks`) and shipped as EIGHT lock-prefixed RMWs plus a
+        // SECOND O(nseq) walk per block. Sum once, publish under `profile` only.
+        // (A frame's last block skips the sum with the rest, above.)
+        let mb: u64 = seqs.iter().map(|q| q.matchlen as u64).sum();
+        {
+            let now = if seqs.is_empty() {
+                0.0
+            } else {
+                mb as f32 / seqs.len() as f32
+            };
+            tables.dfast_mean_ml = if tables.dfast_mean_ml == 0.0 && now == 0.0 {
+                0.0
+            } else {
+                0.75 * tables.dfast_mean_ml + 0.25 * now
+            };
+        }
+        if band_hits > 0 {
+            let now = band_worse as f32 / band_hits as f32;
+            tables.nl_off_worse = if tables.nl_band_meas == 0 {
+                now
+            } else {
+                0.75 * tables.nl_off_worse + 0.25 * now
+            };
+            tables.nl_band_meas = tables.nl_band_meas.saturating_add(1);
+        }
+        tables.nl_band_probe = if tables.nl_band_probe == 0 {
+            NL_BAND_PERIOD
+        } else {
+            tables.nl_band_probe - 1
+        };
+        tables.next_long_yield = if nl_probes == 0 {
+            1.0
+        } else {
+            (nl_hits as f32 / nl_probes as f32).max(tables.next_long_yield * 0.5)
         };
     }
-    if band_hits > 0 {
-        let now = band_worse as f32 / band_hits as f32;
-        tables.nl_off_worse = if tables.nl_band_meas == 0 {
-            now
-        } else {
-            0.75 * tables.nl_off_worse + 0.25 * now
-        };
-        tables.nl_band_meas = tables.nl_band_meas.saturating_add(1);
-    }
-    tables.nl_band_probe = if tables.nl_band_probe == 0 {
-        NL_BAND_PERIOD
-    } else {
-        tables.nl_band_probe - 1
-    };
-    tables.next_long_yield = if nl_probes == 0 {
-        1.0
-    } else {
-        (nl_hits as f32 / nl_probes as f32).max(tables.next_long_yield * 0.5)
-    };
     push_lits_range(lits, src, anchor, block_end);
     // GATE 13 @ L3 FOLLOW-UP: `find_dfast` READ `last_nseq` to size its `seqs`
     // reservation but never WROTE it -- only `find_fast` did, and L3 never calls

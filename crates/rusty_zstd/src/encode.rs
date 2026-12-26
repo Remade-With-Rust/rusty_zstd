@@ -908,9 +908,13 @@ fn encode_block_run(
             h.update(&workspace[off..end]);
         }
         // feed this block's own outcome forward -- free, it is already known
-        let produced = out.len() - before_block;
-        run.r_prev2 = run.r_prev;
-        run.r_prev = produced as f32 / (end - off).max(1) as f32;
+        // (a frame's last block has no next one, and its float division is a
+        // library call on a core without a hardware divider)
+        if !last {
+            let produced = out.len() - before_block;
+            run.r_prev2 = run.r_prev;
+            run.r_prev = produced as f32 / (end - off).max(1) as f32;
+        }
         run.off = end;
     }
     Ok(())

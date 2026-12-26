@@ -2302,16 +2302,22 @@ pub(crate) fn fast_pipe_epilogue(
     // straight assignment latched the search off for the whole frame.
     // Halving gives a ~4-block probe window before it can fall below
     // REP_YIELD_MIN, and one good block restores it immediately.
-    let y = if seqs.is_empty() {
-        0.0
-    } else {
-        rep_hits as f32 / seqs.len() as f32
-    };
-    tables.rep_yield = y.max(tables.rep_yield * 0.5);
-    // The pipelined loop returns HERE, before the main tail -- so before this
-    // it never refreshed `tag_yield` at all and the old global counters just
-    // accumulated across blocks.
-    tables.tag_yield = cand_yield(cand);
+    //
+    // Both yields feed only the NEXT block's gates (and the `profile` taps),
+    // so a one-shot frame's last block skips them: on a core without a
+    // hardware divider each float division is a library call.
+    if !tables.frame_ends || COUNT {
+        let y = if seqs.is_empty() {
+            0.0
+        } else {
+            rep_hits as f32 / seqs.len() as f32
+        };
+        tables.rep_yield = y.max(tables.rep_yield * 0.5);
+        // The pipelined loop returns HERE, before the main tail -- so before this
+        // it never refreshed `tag_yield` at all and the old global counters just
+        // accumulated across blocks.
+        tables.tag_yield = cand_yield(cand);
+    }
     tables.last_nseq = seqs.len();
     if !tables.frame_ends {
         let (ls, lm) = lit_shares(seqs);
@@ -2419,8 +2425,15 @@ pub(crate) fn fast_finder_epilogue(
             tables.rep_len_ratio = 0.75 * tables.rep_len_ratio + 0.25 * (num / den);
         }
     }
+    // The tag yield, pair gain and rep yield below feed only the NEXT block's
+    // gates (and the `profile` taps), so a one-shot frame's last block skips
+    // them: on a core without a hardware divider each float division is a
+    // library call.
+    let feed = !tables.frame_ends || COUNT;
     // GATE 7: feed this block's measured reject share to the next block's gate.
-    tables.tag_yield = cand_yield(cand);
+    if feed {
+        tables.tag_yield = cand_yield(cand);
+    }
     // GATE 13: and this block's share of literal runs the fixed-width copy can catch.
     if !tables.frame_ends {
         let (ls, lm) = lit_shares(seqs);
@@ -2430,7 +2443,7 @@ pub(crate) fn fast_finder_epilogue(
     // feed this block's pair coverage to the next block's gate
     // Attribute only when the search actually RAN -- a rejected block measures
     // nothing, and zeroing it there is what would latch the gate shut.
-    if pair {
+    if pair && feed {
         // BYTES PER PROBE, not bytes per input byte. The cost of this search is
         // one probe; the benefit is the match bytes it covers. Denominating the
         // gain in input bytes prices the benefit against a quantity that has
@@ -2467,12 +2480,14 @@ pub(crate) fn fast_finder_epilogue(
     // straight assignment latched the search off for the whole frame.
     // Halving gives a ~4-block probe window before it can fall below
     // REP_YIELD_MIN, and one good block restores it immediately.
-    let y = if seqs.is_empty() {
-        0.0
-    } else {
-        rep_hits as f32 / seqs.len() as f32
-    };
-    tables.rep_yield = y.max(tables.rep_yield * 0.5);
+    if feed {
+        let y = if seqs.is_empty() {
+            0.0
+        } else {
+            rep_hits as f32 / seqs.len() as f32
+        };
+        tables.rep_yield = y.max(tables.rep_yield * 0.5);
+    }
     tables.last_nseq = seqs.len();
     tables.hash = hash_v;
     tables.tags = tags_v;
