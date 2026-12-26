@@ -2,6 +2,8 @@
 name = "s3zstd"
 version = "0.1.0"
 edition = "2021"
+# Firmware, never a registry crate.
+publish = false
 
 # On-board proof for rusty_zstd's bare-metal support: an ESP32-S3 (Xtensa LX7,
 # 32-bit, NO 64-bit atomics) compressing and decompressing in `no_std + alloc`.
