@@ -6,6 +6,15 @@ based on [Keep a Changelog](https://keepachangelog.com/); this project uses
 
 ## [Unreleased]
 
+### Released -- 0.5.7 (2026-12-25): small messages, with four pull requests by @rickeyski (#58-#61)
+
+- Messages up to 1 KiB compress in 38% to 50% fewer cycles, 15% to 17% fewer at 4 KiB. Up to
+  1 KiB that is level with C on a reused context or ahead; at 4 KiB C still leads.
+- Blocks with few sequences use the predefined tables, as in C. This changes compressed
+  bytes: +0.13% (L1) and +0.21% (L3) at 1 KiB on average, 2.4% on one very repetitive set.
+- An offset table that cannot code a block is never repeated. The Huffman emit loops are
+  compiled once, which makes the code smaller (#61).
+
 ### Released -- 0.5.6 (2026-12-25): six pull requests by @rickeyski (#52-#57)
 
 - ESP32: `compress` no longer crashes in firmware built at `opt-level = "s"` (#51, #55).

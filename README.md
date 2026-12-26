@@ -131,6 +131,26 @@ a caller-provided buffer. In instructions retired (callgrind) a 256-byte row
 went from 150,746 to 23,984 (−84%). The bricks, the refuted alternatives and the
 method: [`docs/plans/small-frame-decode.md`](docs/plans/small-frame-decode.md).</sub>
 
+**0.5.7: small messages compress up to twice as fast**, and up to 1 KiB that is
+level with C zstd or ahead of it. Our one-shot `compress_with` against libzstd 1.5.7 with a
+reused context, our speed relative to C's:
+
+| message | L1, 0.5.6 | **L1, 0.5.7** | L1 size vs C | L3, 0.5.6 | **L3, 0.5.7** | L3 size vs C |
+|---:|---:|---:|---:|---:|---:|---:|
+| 100 B | 0.53× | **1.06×** | 0% | 0.53× | **1.07×** | -0.6% |
+| 256 B | 0.57× | **1.10×** | +2.6% | 0.56× | **1.06×** | +0.3% |
+| 1 KiB | 0.60× | **1.06×** | +5.6% | 0.60× | 0.99× | +2.4% |
+| 4 KiB | 0.71× | 0.84× | +6.3% | 0.67× | 0.80× | +2.6% |
+| 16 KiB | 0.94× | 0.99× | +6.4% | 0.80× | 0.84× | +2.9% |
+
+C still leads at 4 KiB, and at 16 KiB at level 3, and its output is smaller in most
+rows. Part of the work is [@rickeyski](https://github.com/rickeyski)'s.
+
+<sub>2026-12-25, i7-14650HX. 100 messages each from `xml`, `dickens`, `x-ray` and
+`samba`, no checksum. All arms take turns in one process, C being the official
+Windows DLL; CPU cycles of the thread, each arm's best round, geometric mean over
+the four files. Two runs, the lower one shown; they agree within 0.05.</sub>
+
 **Both CLIs at their real defaults.** `zstd -<lvl> <files>` against
 `rzstd -<lvl> <files>`, no flags beyond the level (both default to one thread
 and a content checksum), one invocation per run over the 19-file corpus capped
@@ -156,8 +176,8 @@ scanning every written file). The median of the 10 paired ratios agrees within
 2.35); the full min–max is in the script's output. **Size** is the full,
 uncapped 19-file corpus (355,593,492 bytes), both CLIs at their defaults: at L1
 we emit 116,548,162 bytes against C's 114,259,341. Our encoder's output is
-byte-identical to 0.3.0's, re-verified for this release, so the size column is
-unchanged.</sub>
+byte-identical to 0.3.0's in 0.4.0, so the size column did not change then. 0.5.7
+changes some small blocks (see its changelog), and this table was not measured again.</sub>
 
 **The CLI table is whole-program — read, codec and write — and that flatters
 us.** On this host C's CLI is slow at writing files, and the decode column in
@@ -591,7 +611,8 @@ scalar twins run and the output is identical.
       beat libzstd's one-shot API on rows up to 512 B. In the codec alone our
       encoder is level with C at L9 and ahead at L19; C still leads at L1
       (6–11%) and L3 (6–25%). At default settings we emit +0.3% (L9) to +3.8%
-      (L19) more than C. The CLI beats C's end to end at every level measured
+      (L19) more than C. 0.5.7 made messages up to 1 KiB compress about as fast
+      as C or faster. The CLI beats C's end to end at every level measured
       (see Performance above), partly on its write path
 - [ ] Mission §7's exit bars: compress within **1.25×** of C at L1/L3 (met in
       the codec except x-ray at L3, 1.33×) and decompress within **1.11×** in

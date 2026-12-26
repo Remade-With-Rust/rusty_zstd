@@ -185,7 +185,7 @@ same frames (six silesia files capped at 8 MiB), our speed relative to C's:
 Other targets gain less: the sequence and Huffman loops are assembly only on
 x86-64, and Rust everywhere else. The method is in the
 [repository README](https://github.com/Remade-With-Rust/rusty_zstd#decode-in-the-codec);
-the tables that follow are from 0.4.0.
+the tables further down are from 0.4.0.
 
 **0.5.5: calls in a row share their tables.** The one-shot functions no longer
 allocate them anew for each frame (`std` builds), and a `Decompressor` can decode whole frames
@@ -202,6 +202,24 @@ CPU cycles, mean of 100-frame sets cut from `xml`, `dickens` and `x-ray` at leve
 
 With a dictionary, C's reused context stays well ahead on small frames: ours has
 0.57× its speed at 100 B and 0.78× at 4 KiB.
+
+**0.5.7: small messages compress up to twice as fast**, and up to 1 KiB that is
+level with C zstd or ahead of it. Our one-shot `compress_with` against libzstd 1.5.7 with a
+reused context, our speed relative to C's:
+
+| message | L1, 0.5.6 | **L1, 0.5.7** | L1 size vs C | L3, 0.5.6 | **L3, 0.5.7** | L3 size vs C |
+|---:|---:|---:|---:|---:|---:|---:|
+| 100 B | 0.53× | **1.06×** | 0% | 0.53× | **1.07×** | -0.6% |
+| 256 B | 0.57× | **1.10×** | +2.6% | 0.56× | **1.06×** | +0.3% |
+| 1 KiB | 0.60× | **1.06×** | +5.6% | 0.60× | 0.99× | +2.4% |
+| 4 KiB | 0.71× | 0.84× | +6.3% | 0.67× | 0.80× | +2.6% |
+| 16 KiB | 0.94× | 0.99× | +6.4% | 0.80× | 0.84× | +2.9% |
+
+C still leads at 4 KiB, and at 16 KiB at level 3, and its output is smaller in most
+rows. Part of the work is [@rickeyski](https://github.com/rickeyski)'s.
+
+100 messages each from four silesia files, no checksum, CPU cycles, the lower of two
+runs. The method is in the repository README.
 
 **0.4.0: small frames decode 4–6× faster.** For data compressed one row per
 frame (SpaceDB-shaped JSON rows at level 3), decode time per row against 0.3.1
@@ -236,8 +254,8 @@ Ratios are C's time over ours: **above 1× we are faster.**
 
 Measured for 0.4.0 against the official zstd 1.5.7 binary; each cell is C's
 fastest run over ours (the paired medians agree within 0.13). **Size** is the
-full, uncapped corpus (355,593,492 bytes) and is deterministic; our encoder's
-output is byte-identical to 0.3.0's.
+full, uncapped corpus (355,593,492 bytes) and is deterministic. It was not
+measured again for 0.5.7, which changes some small blocks.
 
 **These are whole-program numbers (read + codec + write), and C's CLI is slow
 at writing files on this host — the decode column is mostly that.** In the

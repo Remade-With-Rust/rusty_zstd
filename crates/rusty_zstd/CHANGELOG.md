@@ -7,6 +7,59 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.7](https://github.com/Remade-With-Rust/rusty_zstd/compare/rusty_zstd-v0.5.6...rusty_zstd-v0.5.7) - 2026-12-25
+
+Small messages compress up to twice as fast. Four pull requests by
+[@rickeyski](https://github.com/rickeyski) (#58 to #61) are part of this release. Thank you.
+**Compressed bytes change** for some small blocks (see Changed). The format does not, and
+0.5.6 reads every one of the 60,000 test outputs.
+
+### Fixed
+
+- *(encode)* the previous block's offset table is never repeated for a block with an
+  offset code that table cannot write
+
+### Changed
+
+- *(encode)* **a block with few sequences uses the predefined tables**, as in C zstd:
+  under 72 sequences for literal and match lengths, under 36 for offsets, at the levels
+  that do not use a lazy or optimal parser. It saves building three tables. On average
+  1 KiB messages grow by 0.13% at level 1 and 0.21% at level 3; other sizes from 100 B to
+  16 KiB by 0.03% or less. Very repetitive messages can grow more: eight generated 1 KiB
+  rows in our tests went from 2,985 to 3,056 bytes (+2.4%). The most one of 60,000 inputs
+  grew was 49 bytes
+
+### Performance
+
+- *(encode)* a small message no longer allocates its work buffers, writes only the
+  literals section it keeps, and does no work for a next block that will not come. The
+  Huffman weights go into a fixed buffer (#58), a short literals section is counted in one
+  table (#59), and code words are built without a branch on absent bytes (#60, all three
+  proposed by @rickeyski; where their code and ours overlapped, the faster one stayed). CPU
+  cycles against 0.5.6 on x86-64, four files, range of two runs:
+
+  | input | level 1 | level 3 |
+  |---:|---:|---:|
+  | 100 B | -49% to -50% | -50% |
+  | 256 B | -48% | -47% to -48% |
+  | 1 KiB | -42% to -44% | -38% to -39% |
+  | 4 KiB | -15% to -17% | -15% to -16% |
+  | 16 KiB | -5% to -9% | -3% to -6% |
+
+  Against C zstd 1.5.7 with a reused context, that is 1.06 to 1.12 times its speed up to
+  1 KiB at level 1, and 0.99 to 1.08 times at level 3. C is still ahead at 4 KiB (0.80 to
+  0.86 times) and at 16 KiB at level 3 (0.84 to 0.87 times)
+- *(encode)* the loops that write Huffman streams are compiled once instead of twice: the
+  code is 7.7 KB smaller on ESP32, 12.9 KB on x86-64 and 5.5 KB on aarch64, as measured by
+  the author (#61, by @rickeyski)
+
+### Tests
+
+- 60,000 inputs, and 15,000 of them again with dictionaries, compress to exactly the bytes
+  of 0.5.6 with the few-sequences rule added, and decode with 0.5.6
+- new tests for the predefined-table rule, for the repeated offset table, and for counting
+  bytes in one table (the last by @rickeyski, adapted)
+
 ## [0.5.6](https://github.com/Remade-With-Rust/rusty_zstd/compare/rusty_zstd-v0.5.5...rusty_zstd-v0.5.6) - 2026-12-25
 
 Six more pull requests by [@rickeyski](https://github.com/rickeyski): a crash on
