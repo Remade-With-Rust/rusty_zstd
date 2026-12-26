@@ -436,6 +436,8 @@ pub(crate) fn encode_oneshot(
 /// [`encode_oneshot`], appending the frame to `out`. On error `out` may hold
 /// a partial frame; the public caller truncates it.
 #[allow(clippy::too_many_arguments)]
+// `inline(never)`: LTO otherwise merges it, and the block coding it has absorbed,
+// into a caller that stays in flash.
 #[cfg_attr(
     all(
         feature = "esp32-iram-small",
@@ -443,6 +445,7 @@ pub(crate) fn encode_oneshot(
         target_os = "none"
     ),
     allow(unsafe_code),
+    inline(never),
     link_section = ".rwtext.rusty_zstd.encode_oneshot_into"
 )]
 pub(crate) fn encode_oneshot_into(
