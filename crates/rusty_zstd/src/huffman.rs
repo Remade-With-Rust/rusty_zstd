@@ -1791,23 +1791,15 @@ impl HuffCTable {
             .unwrap_or(&[])
     }
 
-    /// ALLOC-2: `encode_stream` with a recycled output buffer. Mirrors the
-    /// arm dispatch below exactly -- same arms, same order, same bytes.
-    fn encode_stream_into(&self, src: &[u8], buf: Vec<u8>) -> Result<Vec<u8>, Error> {
-        if crate::encode::huff_fast_enabled() {
-            #[cfg(all(target_arch = "x86_64", feature = "std"))]
-            if crate::simd::has_bmi2() {
-                crate::kreach::hit(crate::kreach::K_HUF_ENC);
-                // SAFETY: guarded by runtime CPUID; the body is identical.
-                #[allow(unsafe_code)]
-                return unsafe { self.encode_stream_unrolled_bmi2_into(src, buf) };
-            }
-            crate::kreach::miss(crate::kreach::K_HUF_ENC);
-            self.encode_stream_unrolled_into(src, buf)
-        } else {
-            crate::kreach::miss(crate::kreach::K_HUF_ENC);
-            self.encode_stream_scalar_into(src, buf)
-        }
+    /// ALLOC-2: `encode_stream` with a recycled output buffer: the buffer
+    /// cleared, then `encode_stream_append`, whose arms are the same. It used
+    /// to dispatch to `_into` twins of its own, each of which inlined the six
+    /// `emit_celt` loops again: a second copy of the emit code per ISA (about
+    /// 8 KB on Xtensa) for the 1-stream sections of treeless candidates.
+    fn encode_stream_into(&self, src: &[u8], mut buf: Vec<u8>) -> Result<Vec<u8>, Error> {
+        buf.clear();
+        self.encode_stream_append(src, &mut buf)?;
+        Ok(buf)
     }
 
     #[allow(dead_code)] // PHASE C re-adjudication arm (`RZSTD_HUFF_FAST`); kept as the
@@ -1845,28 +1837,6 @@ impl HuffCTable {
     #[inline(never)]
     unsafe fn encode_stream_unrolled_bmi2(&self, src: &[u8]) -> Result<Vec<u8>, Error> {
         self.encode_stream_unrolled_body(src, Vec::new())
-    }
-
-    /// ALLOC-2: the BMI2 twin's recycled-buffer form. Kept a separate
-    /// `#[target_feature]` function for the same reason the twin exists at all.
-    #[cfg(all(target_arch = "x86_64", feature = "std"))]
-    // `lzcnt` ADDED. This is the arm that SHIPS (`encode_stream_into` is the
-    // route `write_literals` takes; the allocating sibling above is
-    // `#[allow(dead_code)]`), and it was the only BMI2 twin in the crate
-    // enabling `bmi2` alone -- its own non-shipping twin already had both.
-    // Without `lzcnt`, `leading_zeros` in the bit-width chain lowers to `bsr`
-    // plus its zero-input fixup instead of one instruction.
-    #[target_feature(enable = "bmi2,lzcnt")]
-    #[allow(unsafe_code)]
-    #[inline(never)]
-    unsafe fn encode_stream_unrolled_bmi2_into(
-        &self,
-        src: &[u8],
-        buf: Vec<u8>,
-    ) -> Result<Vec<u8>, Error> {
-        // Calls the BODY, not the baseline wrapper: calling the wrapper is
-        // what made this a `jmp` thunk. See `encode_stream_unrolled_body`.
-        self.encode_stream_unrolled_body(src, buf)
     }
 
     /// True iff every byte in `src` has a code. Treeless reuse of `prev` must
@@ -1987,12 +1957,6 @@ impl HuffCTable {
             return Err(Error::Corruption);
         }
         Ok(self.encode_rev_into(src, buf))
-    }
-
-    /// ALLOC-2, unrolled twin -- the BASELINE arm. See `encode_stream_scalar_into`.
-    #[inline(never)]
-    fn encode_stream_unrolled_into(&self, src: &[u8], buf: Vec<u8>) -> Result<Vec<u8>, Error> {
-        self.encode_stream_unrolled_body(src, buf)
     }
 
     /// The literal emit loop, in C's shape (`HUF_compress1X_usingCTable_internal_body_loop`,
