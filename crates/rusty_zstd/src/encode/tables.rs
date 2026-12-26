@@ -660,6 +660,11 @@ impl MatchTables {
         Self::new_sized(params, None)
     }
 
+    #[cfg_attr(
+        all(feature = "esp32-iram", target_arch = "xtensa", target_os = "none"),
+        allow(unsafe_code),
+        link_section = ".rwtext.rusty_zstd.new_sized"
+    )]
     pub(crate) fn new_sized(params: CompressionParameters, src_len: Option<u64>) -> Self {
         Self::new_reusing(params, src_len, TableBufs::default())
     }
@@ -1032,6 +1037,11 @@ impl MatchTables {
 
     /// Allocate the array form of the Fast tag filter (for callers with no
     /// frame length to prove the packed bound -- the streaming compressor).
+    #[cfg_attr(
+        all(feature = "esp32-iram", target_arch = "xtensa", target_os = "none"),
+        allow(unsafe_code),
+        link_section = ".rwtext.rusty_zstd.alloc_fast_tags"
+    )]
     pub(crate) fn alloc_fast_tags(&mut self, params: CompressionParameters) {
         // TAG AUDIT hole #2 closed: streaming DFast now gets the array form
         // too (this was Fast-only, leaving `dtag_on` false for every

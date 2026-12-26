@@ -554,6 +554,11 @@ fn read_table<const N: usize>(
 
 /// NCount header plus matching CTable (dictionary entropy / trainer).
 #[cfg(feature = "alloc")]
+#[cfg_attr(
+    all(feature = "esp32-iram", target_arch = "xtensa", target_os = "none"),
+    allow(unsafe_code),
+    link_section = ".rwtext.rusty_zstd.read_ncount_ctable"
+)]
 pub(crate) fn read_ncount_ctable(
     src: &[u8],
     max_symbol: usize,
@@ -1039,6 +1044,11 @@ impl FseCTable {
     /// side of the same build, is already `#[inline(never)]` for exactly this
     /// reason. This is the encode side of that parity.
     #[inline(never)]
+    #[cfg_attr(
+        all(feature = "esp32-iram", target_arch = "xtensa", target_os = "none"),
+        allow(unsafe_code),
+        link_section = ".rwtext.rusty_zstd.from_norm"
+    )]
     pub(crate) fn from_norm(norm: &[i16], table_log: u8) -> Result<Self, Error> {
         // T4: `max_sv` is `norm.len().saturating_sub(1)`, which SILENTLY yields
         // 0 for an empty `norm` and then indexes `norm[0]`. Rejecting it here
@@ -1308,6 +1318,11 @@ pub(crate) fn optimal_table_log(max_log: u8, src_size: usize, max_symbol: usize)
 /// answer is `Err`, which every caller takes as "no Compressed candidate".
 #[cfg(feature = "alloc")]
 #[inline(always)]
+#[cfg_attr(
+    all(feature = "esp32-iram", target_arch = "xtensa", target_os = "none"),
+    allow(unsafe_code),
+    link_section = ".rwtext.rusty_zstd.normalize_count_into"
+)]
 pub(crate) fn normalize_count_into(
     count: &[u32],
     table_log: u8,
@@ -1410,6 +1425,11 @@ pub(crate) fn normalize_count_into(
 #[cfg(feature = "alloc")]
 #[cold]
 #[inline(never)]
+#[cfg_attr(
+    all(feature = "esp32-iram", target_arch = "xtensa", target_os = "none"),
+    allow(unsafe_code),
+    link_section = ".rwtext.rusty_zstd.normalize_by_table_size"
+)]
 fn normalize_by_table_size(
     count: &[u32],
     table_log: u8,
@@ -1502,6 +1522,11 @@ pub(crate) fn normalize_count(
 
 /// FSE_writeNCount into `out`; returns the header's length. `out` needs
 /// `2 * norm.len() + 8` bytes: a symbol adds at most 12 bits.
+#[cfg_attr(
+    all(feature = "esp32-iram", target_arch = "xtensa", target_os = "none"),
+    allow(unsafe_code),
+    link_section = ".rwtext.rusty_zstd.write_ncount_into"
+)]
 pub(crate) fn write_ncount_into(
     norm: &[i16],
     table_log: u8,
@@ -1848,6 +1873,11 @@ pub(crate) fn ncount_and_norm(
 /// `ncount_and_norm` without the header: the normalised counts (`norm[..n]`)
 /// and the table log, as `(n, log)`. Enough to price a table.
 #[cfg(feature = "alloc")]
+#[cfg_attr(
+    all(feature = "esp32-iram", target_arch = "xtensa", target_os = "none"),
+    allow(unsafe_code),
+    link_section = ".rwtext.rusty_zstd.norm_and_log"
+)]
 pub(crate) fn norm_and_log(
     count: &[u32],
     max_log: u8,
@@ -1878,6 +1908,11 @@ pub(crate) fn norm_and_log(
 /// 0. The spread, the state table and the pool traffic are 60% of a
 /// candidate's build and none of it reaches the price.
 #[cfg(feature = "alloc")]
+#[cfg_attr(
+    all(feature = "esp32-iram", target_arch = "xtensa", target_os = "none"),
+    allow(unsafe_code),
+    link_section = ".rwtext.rusty_zstd.norm_bit_cost"
+)]
 pub(crate) fn norm_bit_cost(norm: &[i16], table_log: u8, counts: &[u32]) -> u64 {
     let log = u32::from(table_log);
     let mut c = 0u64;
@@ -2018,6 +2053,11 @@ unsafe fn weights_into_bmi2(
 /// The BASELINE arm. Outlined so the body is generated once for non-BMI2
 /// hosts rather than inlined into every caller.
 #[inline(never)]
+#[cfg_attr(
+    all(feature = "esp32-iram", target_arch = "xtensa", target_os = "none"),
+    allow(unsafe_code),
+    link_section = ".rwtext.rusty_zstd.weights_into_inner"
+)]
 fn weights_into_inner(dst: &mut [u8], src: &[u8], max_out: usize) -> Result<(usize, usize), Error> {
     weights_into_body(dst, src, max_out)
 }

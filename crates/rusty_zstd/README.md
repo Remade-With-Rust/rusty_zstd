@@ -82,6 +82,26 @@ also bounds what is reserved.
 | `profile` | | the in-process stage profiler and its counters (off = zero overhead) |
 | `bench-arms` | | the repository's A/B arms: reads the `RZSTD_*` environment variables and exports the `#[doc(hidden)]` setters and counters, for benchmark harnesses only (implied by `profile`); without it nothing can move the codec off its shipping defaults |
 
+### Faster compression on the classic ESP32
+
+On a classic ESP32, compressing small messages mostly waits for code to load
+from flash. Two opt-in features run that code from instruction RAM instead,
+with the same output:
+
+```toml
+rusty_zstd = { version = "0.5", default-features = false, features = ["alloc", "esp32-iram"] }
+```
+
+| Feature | Moves | Instruction RAM |
+|---|---|---|
+| `esp32-iram-small` | the five largest level 1 functions | about 28 KB, more with LTO |
+| `esp32-iram` | the level 1-3 compression path | about 84 KB, more with LTO |
+
+They are off by default because instruction RAM is small and WiFi uses much of
+it: a firmware that runs out no longer links. They need `esp-hal`, whose linker
+script provides the `.rwtext` section, and do nothing on other architectures or
+under ESP-IDF.
+
 ## Quick start
 
 ```rust

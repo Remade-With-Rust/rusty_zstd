@@ -10,6 +10,11 @@
 
 use super::*;
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(
+    all(feature = "esp32-iram", target_arch = "xtensa", target_os = "none"),
+    allow(unsafe_code),
+    link_section = ".rwtext.rusty_zstd.encode_block"
+)]
 pub(crate) fn encode_block(
     out: &mut Vec<u8>,
     src: &[u8],
@@ -780,6 +785,11 @@ pub(crate) fn write_block_header(out: &mut Vec<u8>, last: bool, ty: BlockType, s
     out.push((n >> 16) as u8);
 }
 
+#[cfg_attr(
+    all(feature = "esp32-iram", target_arch = "xtensa", target_os = "none"),
+    allow(unsafe_code),
+    link_section = ".rwtext.rusty_zstd.write_frame_header"
+)]
 pub(crate) fn write_frame_header(
     out: &mut Vec<u8>,
     src_len: u64,
@@ -869,6 +879,15 @@ pub fn set_enc_avx2_arm(on: bool) {
     );
 }
 
+#[cfg_attr(
+    all(
+        feature = "esp32-iram-small",
+        target_arch = "xtensa",
+        target_os = "none"
+    ),
+    allow(unsafe_code),
+    link_section = ".rwtext.rusty_zstd.write_literals"
+)]
 pub(crate) fn write_literals(
     dst: &mut Vec<u8>,
     lits: &[u8],
@@ -933,6 +952,11 @@ pub(crate) fn write_nseq(dst: &mut Vec<u8>, n: u32) {
     }
 }
 
+#[cfg_attr(
+    all(feature = "esp32-iram", target_arch = "xtensa", target_os = "none"),
+    allow(unsafe_code),
+    link_section = ".rwtext.rusty_zstd.write_sequences"
+)]
 pub(crate) fn write_sequences(
     dst: &mut Vec<u8>,
     seqs: &[Seq],
@@ -960,6 +984,11 @@ pub(crate) fn write_sequences(
 /// three ISA twins. Returns the coded sequences plus the three histograms.
 #[inline(never)]
 #[allow(clippy::type_complexity)]
+#[cfg_attr(
+    all(feature = "esp32-iram", target_arch = "xtensa", target_os = "none"),
+    allow(unsafe_code),
+    link_section = ".rwtext.rusty_zstd.build_coded_pass"
+)]
 pub(crate) fn build_coded_pass(
     seqs: &[Seq],
     reps: &mut [u32; 3],
@@ -1306,6 +1335,11 @@ impl SeqBitWriter<'_> {
     /// is exactly what pinned `BitCStream`'s fields to the stack.
     #[cold]
     #[inline(never)]
+    #[cfg_attr(
+        all(feature = "esp32-iram", target_arch = "xtensa", target_os = "none"),
+        allow(unsafe_code),
+        link_section = ".rwtext.rusty_zstd.add_wide"
+    )]
     fn add_wide(mut self, mut ex: u64, mut ex_bits: u32) -> Result<Self, Error> {
         self.flush()?;
         if ex_bits > 56 {
@@ -1361,6 +1395,11 @@ impl SeqBitWriter<'_> {
 /// fifteen registers. An `FseCTable` that kept `delta` and `state_table` in
 /// ONE buffer would get the SEQ-8 loop without the copy.
 #[inline(never)]
+#[cfg_attr(
+    all(feature = "esp32-iram", target_arch = "xtensa", target_os = "none"),
+    allow(unsafe_code),
+    link_section = ".rwtext.rusty_zstd.encode_seq_bits"
+)]
 pub(crate) fn encode_seq_bits(
     coded: &[CodedSeq],
     ll_t: &FseCTable,
@@ -1506,6 +1545,15 @@ impl core::ops::Deref for SeqTable<'_> {
 /// in the crate at 12,413 x 3 = 36K instructions.
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
+#[cfg_attr(
+    all(
+        feature = "esp32-iram-small",
+        target_arch = "xtensa",
+        target_os = "none"
+    ),
+    allow(unsafe_code),
+    link_section = ".rwtext.rusty_zstd.select_seq_table"
+)]
 pub(crate) fn select_seq_table<'a>(
     counts: &[u32],
     _alphabet: usize,

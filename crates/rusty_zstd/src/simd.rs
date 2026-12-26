@@ -924,6 +924,11 @@ pub(crate) fn count_eq_len_words(a: &[u8], b: &[u8], max: usize) -> usize {
 /// # Safety
 /// `a[0..max]` and `b[0..max]` must be valid to read.
 #[inline(never)]
+#[cfg_attr(
+    all(feature = "esp32-iram", target_arch = "xtensa", target_os = "none"),
+    allow(unsafe_code),
+    link_section = ".rwtext.rusty_zstd.count_eq_len_words_raw"
+)]
 pub(crate) unsafe fn count_eq_len_words_raw(
     a: *const u8,
     b: *const u8,

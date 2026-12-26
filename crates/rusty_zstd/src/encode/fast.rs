@@ -325,6 +325,30 @@ pub(crate) fn find_fast(
             };
             #[cfg(not(all(target_arch = "x86_64", feature = "std")))]
             let out = match shape {
+                #[cfg(all(
+                    feature = "esp32-iram-small",
+                    target_arch = "xtensa",
+                    target_os = "none"
+                ))]
+                1 => find_fast_impl_iram(
+                    $p,
+                    $r,
+                    wide_block,
+                    s0,
+                    pipe_on,
+                    src,
+                    block_start,
+                    block_end,
+                    window,
+                    params,
+                    tables,
+                    reps,
+                ),
+                #[cfg(not(all(
+                    feature = "esp32-iram-small",
+                    target_arch = "xtensa",
+                    target_os = "none"
+                )))]
                 1 => find_fast_impl::<1>(
                     $p,
                     $r,
@@ -506,6 +530,47 @@ pub(crate) fn find_fast_impl<const SHAPE: u8>(
     )
 }
 
+/// `find_fast_impl::<1>` for the ESP32's instruction RAM. A section attribute on
+/// the generic function would move all three shapes; level 1 runs only this one.
+#[cfg(all(
+    feature = "esp32-iram-small",
+    target_arch = "xtensa",
+    target_os = "none"
+))]
+#[allow(unsafe_code)]
+#[allow(clippy::too_many_arguments)]
+#[link_section = ".rwtext.rusty_zstd.find_fast_impl"]
+#[inline(never)]
+pub(crate) fn find_fast_impl_iram(
+    packed: bool,
+    rep: bool,
+    wide: bool,
+    step_rt: usize,
+    pipe_rt: bool,
+    src: &[u8],
+    block_start: usize,
+    block_end: usize,
+    window: usize,
+    params: CompressionParameters,
+    tables: &mut MatchTables,
+    reps: [u32; 3],
+) -> (Vec<Seq>, Vec<u8>) {
+    find_fast_impl_inner::<false, 1>(
+        packed,
+        rep,
+        wide,
+        step_rt,
+        pipe_rt,
+        src,
+        block_start,
+        block_end,
+        window,
+        params,
+        tables,
+        reps,
+    )
+}
+
 #[cfg(all(target_arch = "x86_64", feature = "std"))]
 #[target_feature(enable = "bmi2,lzcnt")]
 #[allow(clippy::too_many_arguments)]
@@ -546,6 +611,11 @@ pub(crate) unsafe fn find_fast_impl_bmi2<const SHAPE: u8>(
 /// half of `fast_finder_epilogue`. Runs once per BLOCK.
 #[inline(never)]
 #[allow(clippy::type_complexity)]
+#[cfg_attr(
+    all(feature = "esp32-iram", target_arch = "xtensa", target_os = "none"),
+    allow(unsafe_code),
+    link_section = ".rwtext.rusty_zstd.fast_finder_prologue"
+)]
 pub(crate) fn fast_finder_prologue(
     src: &[u8],
     block_start: usize,
@@ -2187,6 +2257,11 @@ pub(crate) fn fast_pipe_scan<const BMI2: bool, const SHAPE: u8>(
 /// `fast_finder_epilogue` (the main tail). Runs once per block.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(
+    all(feature = "esp32-iram", target_arch = "xtensa", target_os = "none"),
+    allow(unsafe_code),
+    link_section = ".rwtext.rusty_zstd.fast_pipe_epilogue"
+)]
 pub(crate) fn fast_pipe_epilogue(
     tables: &mut MatchTables,
     src: &[u8],
@@ -2286,6 +2361,11 @@ pub(crate) fn fast_pipe_epilogue(
 /// BLOCK, and inlined it existed once per COPY.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(
+    all(feature = "esp32-iram", target_arch = "xtensa", target_os = "none"),
+    allow(unsafe_code),
+    link_section = ".rwtext.rusty_zstd.fast_finder_epilogue"
+)]
 pub(crate) fn fast_finder_epilogue(
     tables: &mut MatchTables,
     src: &[u8],
@@ -2495,6 +2575,11 @@ pub(crate) fn fast_probe_wide<const SAFE: bool>(
     }
 }
 
+#[cfg_attr(
+    all(feature = "esp32-iram", target_arch = "xtensa", target_os = "none"),
+    allow(unsafe_code),
+    link_section = ".rwtext.rusty_zstd.fast_probe"
+)]
 pub(crate) fn fast_probe(
     cand: &mut (u64, u64),
     src: &[u8],

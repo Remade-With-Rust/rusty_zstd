@@ -395,6 +395,7 @@ also bounds what is reserved.
 | `std` | ✅ | `std::io`-shaped streaming, multi-threading, the trainer, runtime ISA dispatch |
 | `alloc` | ✅ | implied by `std`; the minimum supported configuration |
 | `profile` | | the in-process stage profiler and its counters (off = zero overhead) |
+| `esp32-iram-small`, `esp32-iram` | | bare-metal Xtensa with `esp-hal` only: run the largest level 1 functions (about 28 KB), or the whole level 1-3 compression path (about 84 KB), from instruction RAM; no effect on other targets |
 | `bench-arms` | | the repository's A/B arms: reads the `RZSTD_*` environment variables and exports the `#[doc(hidden)]` setters and counters, for benchmark harnesses only (implied by `profile`); without it nothing can move the codec off its shipping defaults |
 
 ## Quick start

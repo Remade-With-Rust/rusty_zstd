@@ -11,6 +11,11 @@
 use super::*;
 /// Split out for register allocation -- see brick 48 on `find_fast_impl`.
 #[inline(never)]
+#[cfg_attr(
+    all(feature = "esp32-iram", target_arch = "xtensa", target_os = "none"),
+    allow(unsafe_code),
+    link_section = ".rwtext.rusty_zstd.find_dfast"
+)]
 pub(crate) fn find_dfast(
     src: &[u8],
     block_start: usize,
@@ -134,6 +139,11 @@ pub(crate) fn find_dfast_impl<const HLOG: u32, const PACKED: bool>(
 /// its five inlined HLOG copies. Runs once per block; `#[inline(never)]`.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(
+    all(feature = "esp32-iram", target_arch = "xtensa", target_os = "none"),
+    allow(unsafe_code),
+    link_section = ".rwtext.rusty_zstd.dfast_finder_epilogue"
+)]
 pub(crate) fn dfast_finder_epilogue(
     tables: &mut MatchTables,
     src: &[u8],
@@ -264,6 +274,11 @@ pub(crate) struct DfastGates {
 /// factored out of its five HLOG copies. Runs once per block.
 #[inline(never)]
 #[allow(clippy::type_complexity)]
+#[cfg_attr(
+    all(feature = "esp32-iram", target_arch = "xtensa", target_os = "none"),
+    allow(unsafe_code),
+    link_section = ".rwtext.rusty_zstd.dfast_finder_prologue"
+)]
 pub(crate) fn dfast_finder_prologue(
     src: &[u8],
     block_start: usize,
@@ -529,6 +544,11 @@ pub(crate) fn dfast_long_slot_packed(tables: &MatchTables, h: usize, tag: u8, on
 /// inline loop verbatim: `put_h_tag`/`put_hl_tag` inlined, same representation.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(
+    all(feature = "esp32-iram", target_arch = "xtensa", target_os = "none"),
+    allow(unsafe_code),
+    link_section = ".rwtext.rusty_zstd.dfast_stride_fill"
+)]
 pub(crate) fn dfast_stride_fill(
     tables: &mut MatchTables,
     src: &[u8],

@@ -41,6 +41,14 @@ mt = ["std"]
 # (issue #33). `rusty_zstd-bench` turns it on; `profile` implies it.
 bench-arms = ["std"]
 profile = ["std", "bench-arms"]
+# Run the level 1-3 encode path from instruction RAM on bare-metal Xtensa
+# (issue #62). The functions go into `.rwtext`, the section esp-hal's linker
+# script places in IRAM; on every other target both features do nothing.
+# OFF by default: IRAM is small and fixed, WiFi uses much of it, and a firmware
+# that runs out no longer links. Only the application knows what it has left.
+# `esp32-iram-small` moves the five largest level-1 functions only.
+esp32-iram-small = []
+esp32-iram = ["esp32-iram-small"]
 # Install rusty_alloc as the process-wide allocator.
 #
 # OFF by default, and that is deliberate rather than cautious. `rusty_alloc_default`

@@ -436,6 +436,15 @@ pub(crate) fn encode_oneshot(
 /// [`encode_oneshot`], appending the frame to `out`. On error `out` may hold
 /// a partial frame; the public caller truncates it.
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(
+    all(
+        feature = "esp32-iram-small",
+        target_arch = "xtensa",
+        target_os = "none"
+    ),
+    allow(unsafe_code),
+    link_section = ".rwtext.rusty_zstd.encode_oneshot_into"
+)]
 pub(crate) fn encode_oneshot_into(
     out: &mut Vec<u8>,
     src: &[u8],
@@ -826,6 +835,11 @@ struct RunBounds {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(
+    all(feature = "esp32-iram", target_arch = "xtensa", target_os = "none"),
+    allow(unsafe_code),
+    link_section = ".rwtext.rusty_zstd.encode_block_run"
+)]
 fn encode_block_run(
     out: &mut Vec<u8>,
     workspace: &[u8],
@@ -2858,6 +2872,11 @@ mod block;
 pub use block::*;
 
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(
+    all(feature = "esp32-iram", target_arch = "xtensa", target_os = "none"),
+    allow(unsafe_code),
+    link_section = ".rwtext.rusty_zstd.find_sequences"
+)]
 fn find_sequences(
     src: &[u8],
     block_start: usize,
@@ -2953,6 +2972,11 @@ fn find_sequences_inner(
     (seqs, lits)
 }
 
+#[cfg_attr(
+    all(feature = "esp32-iram", target_arch = "xtensa", target_os = "none"),
+    allow(unsafe_code),
+    link_section = ".rwtext.rusty_zstd.find_sequences_strategy"
+)]
 fn find_sequences_strategy(
     src: &[u8],
     block_start: usize,
@@ -3445,6 +3469,11 @@ fn fill_fast_after_match(
 /// `let _ = mls;`. It was set up at every one of the three call sites, on
 /// every match, in all 280 copies.
 #[inline(never)]
+#[cfg_attr(
+    all(feature = "esp32-iram", target_arch = "xtensa", target_os = "none"),
+    allow(unsafe_code),
+    link_section = ".rwtext.rusty_zstd.emit_fast_seq_plain"
+)]
 fn emit_fast_seq_plain(
     ctx: &FastEmitCtx,
     hash: &mut [u32],
@@ -7631,6 +7660,11 @@ fn mls_xor(src: &[u8], m: usize, ip: usize, mls: usize, smask: u64) -> Option<u6
 /// arguments, spilled at every kernel entry, in a loop already one register
 /// short. Called on `FUSED_LONG` only (~0.04 per byte at L9).
 #[inline(never)]
+#[cfg_attr(
+    all(feature = "esp32-iram", target_arch = "xtensa", target_os = "none"),
+    allow(unsafe_code),
+    link_section = ".rwtext.rusty_zstd.walk_count8"
+)]
 fn walk_count8(ctx: &ChainCtx, m: usize, ip: usize) -> usize {
     #[cfg(feature = "profile")]
     FUSED_LONG.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
@@ -9320,6 +9354,11 @@ pub(crate) fn count_match(src: &[u8], m: usize, ip: usize, limit: usize) -> usiz
 /// both in bounds.
 #[inline(never)]
 #[allow(unsafe_code)]
+#[cfg_attr(
+    all(feature = "esp32-iram", target_arch = "xtensa", target_os = "none"),
+    allow(unsafe_code),
+    link_section = ".rwtext.rusty_zstd.count_match_raw"
+)]
 unsafe fn count_match_raw(base: *const u8, m: usize, ip: usize, limit: usize) -> usize {
     debug_assert!(m <= ip);
     if ip >= limit {

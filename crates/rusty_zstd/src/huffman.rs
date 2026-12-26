@@ -1222,6 +1222,11 @@ fn complete_weights(wbuf: &mut [u8; 256], n_wo: usize) -> Result<([u32; 13], u8)
 /// once per block and once per dictionary, so a call is free at that rate,
 /// and the two cold stamps were not.
 #[inline(never)]
+#[cfg_attr(
+    all(feature = "esp32-iram", target_arch = "xtensa", target_os = "none"),
+    allow(unsafe_code),
+    link_section = ".rwtext.rusty_zstd.table_from_weights"
+)]
 pub(crate) fn table_from_weights(
     recycle: Option<HuffmanTable>,
     wbuf: &mut [u8; 256],
@@ -1907,6 +1912,11 @@ impl HuffCTable {
     /// have to stay resident.
     #[cold]
     #[inline(never)]
+    #[cfg_attr(
+        all(feature = "esp32-iram", target_arch = "xtensa", target_os = "none"),
+        allow(unsafe_code),
+        link_section = ".rwtext.rusty_zstd.encode_stream_scalar_into"
+    )]
     fn encode_stream_scalar_into(&self, src: &[u8], buf: Vec<u8>) -> Result<Vec<u8>, Error> {
         if src.is_empty() {
             return Err(Error::Corruption);
@@ -2008,6 +2018,11 @@ impl HuffCTable {
     /// `encode_stream_into` -- same arms, same order, same bytes. Returns the
     /// stream's length. The scalar arm (`RZSTD_HUFF_FAST=0`) stages through
     /// its own buffer.
+    #[cfg_attr(
+        all(feature = "esp32-iram", target_arch = "xtensa", target_os = "none"),
+        allow(unsafe_code),
+        link_section = ".rwtext.rusty_zstd.encode_stream_append"
+    )]
     fn encode_stream_append(&self, src: &[u8], dst: &mut Vec<u8>) -> Result<usize, Error> {
         if src.is_empty() {
             return Err(Error::Corruption);
@@ -2041,6 +2056,15 @@ impl HuffCTable {
 
     /// The BASELINE arm of `encode_stream_append`.
     #[inline(never)]
+    #[cfg_attr(
+        all(
+            feature = "esp32-iram-small",
+            target_arch = "xtensa",
+            target_os = "none"
+        ),
+        allow(unsafe_code),
+        link_section = ".rwtext.rusty_zstd.encode_stream_append_plain"
+    )]
     fn encode_stream_append_plain(&self, src: &[u8], dst: &mut Vec<u8>) -> usize {
         self.encode_rev_append(src, dst)
     }
@@ -2150,6 +2174,11 @@ impl HuffCTable {
 /// Also returns the bits the whole input takes in this code: every symbol
 /// costs one bit per internal node above it, so that is the sum of the
 /// internal nodes' weights, which the merge has in hand.
+#[cfg_attr(
+    all(feature = "esp32-iram", target_arch = "xtensa", target_os = "none"),
+    allow(unsafe_code),
+    link_section = ".rwtext.rusty_zstd.huffman_nbits"
+)]
 fn huffman_nbits(freq: &[u32; 256]) -> Result<([u8; 256], u64), Error> {
     // P9: the lengths of the same code the two-queue merge built (N13), found
     // in one array instead of a node arena and a walk of it. Same lengths, so
@@ -2355,6 +2384,11 @@ pub fn take_e12_scan() -> [u64; 3] {
 // (baseline / bmi2 / avx2). Same finding as `select_seq_table`, which
 // shrank `write_sequences` from 12,413 to 2,216 instructions.
 #[inline(never)]
+#[cfg_attr(
+    all(feature = "esp32-iram", target_arch = "xtensa", target_os = "none"),
+    allow(unsafe_code),
+    link_section = ".rwtext.rusty_zstd.limit_nbits"
+)]
 fn limit_nbits(nbits: &mut [u8; 256], present: &[u8], max_bits: u8) {
     // ONE STEP AT A TIME, AS BEFORE -- ONLY THE SEARCH CHANGED. Each step of
     // the two repair loops asked "which present symbol has the shortest
@@ -2480,6 +2514,11 @@ fn limit_nbits_scan(nbits: &mut [u8; 256], present: &[u8], max_bits: u8) {
 // (baseline / bmi2 / avx2). Same finding as `select_seq_table`, which
 // shrank `write_sequences` from 12,413 to 2,216 instructions.
 #[inline(never)]
+#[cfg_attr(
+    all(feature = "esp32-iram", target_arch = "xtensa", target_os = "none"),
+    allow(unsafe_code),
+    link_section = ".rwtext.rusty_zstd.ctable_from_nbits"
+)]
 fn ctable_from_nbits(nbits: &[u8; 256], freq: Option<&[u32; 256]>) -> Result<HuffCTable, Error> {
     let max_symbol = nbits
         .iter()
@@ -2524,6 +2563,11 @@ fn ctable_from_nbits(nbits: &[u8; 256], freq: Option<&[u32; 256]>) -> Result<Huf
 }
 
 #[cfg(feature = "alloc")]
+#[cfg_attr(
+    all(feature = "esp32-iram", target_arch = "xtensa", target_os = "none"),
+    allow(unsafe_code),
+    link_section = ".rwtext.rusty_zstd.ctable_from_weights"
+)]
 pub(crate) fn ctable_from_weights(weights: &[u8]) -> Result<HuffCTable, Error> {
     let mut wtmp = [0u8; 256];
     if weights.len() > 255 {
@@ -2825,6 +2869,11 @@ fn write_tree_fse(weights: &[u8]) -> Result<TreeBuf, Error> {
 /// weights (header < 128), matching libzstd `HUF_writeCTable`.
 #[cfg(feature = "alloc")]
 #[inline(never)]
+#[cfg_attr(
+    all(feature = "esp32-iram", target_arch = "xtensa", target_os = "none"),
+    allow(unsafe_code),
+    link_section = ".rwtext.rusty_zstd.write_tree"
+)]
 pub(crate) fn write_tree(ct: &HuffCTable) -> Result<TreeBuf, Error> {
     let weights = ct.weights();
     // The direct form's length is known without writing it.
@@ -2878,6 +2927,11 @@ fn write_lit_huff_header_into(
 
 /// The header bytes themselves, shared by the `Vec` and append forms so the
 /// format arithmetic cannot drift between them.
+#[cfg_attr(
+    all(feature = "esp32-iram", target_arch = "xtensa", target_os = "none"),
+    allow(unsafe_code),
+    link_section = ".rwtext.rusty_zstd.lit_huff_header_bytes"
+)]
 fn lit_huff_header_bytes(
     lit_type: u8,
     n_streams: u32,
@@ -2928,6 +2982,11 @@ fn lit_huff_header_bytes(
 /// `sum_i ceil(bits_i/8) != ceil(sum bits/8)` (up to 3 bytes apart), and 3 bytes
 /// is enough to flip the winner and move the bitstream.
 #[cfg(feature = "alloc")]
+#[cfg_attr(
+    all(feature = "esp32-iram", target_arch = "xtensa", target_os = "none"),
+    allow(unsafe_code),
+    link_section = ".rwtext.rusty_zstd.body_bytes_exact"
+)]
 fn body_bytes_exact(ct: &HuffCTable, seg: &[[u32; 256]], n_streams: u32) -> Option<usize> {
     let mut total = if n_streams == 4 { 6 } else { 0 };
     for h in seg.iter() {
@@ -3025,6 +3084,11 @@ fn segment_histograms_fill(lits: &[u8], segs: &mut [[u32; 256]]) {
 /// different slots; the final fold is 256 adds x 3. Counts are IDENTICAL by
 /// commutativity, so this is byte-exact by construction.
 #[cfg(feature = "alloc")]
+#[cfg_attr(
+    all(feature = "esp32-iram", target_arch = "xtensa", target_os = "none"),
+    allow(unsafe_code),
+    link_section = ".rwtext.rusty_zstd.hist_count"
+)]
 fn hist_count(bytes: &[u8], h: &mut [u32; 256]) {
     // Clearing and folding three more tables costs more than the waits they
     // avoid until there are this many bytes (C draws its line at 1500).
@@ -3177,6 +3241,11 @@ pub(crate) fn literals_worth_huffman(lits: &[u8]) -> bool {
 /// literal in order, so `encode_literals_section_into` runs this on the
 /// histogram it builds anyway instead of counting the literals twice.
 #[cfg(feature = "alloc")]
+#[cfg_attr(
+    all(feature = "esp32-iram", target_arch = "xtensa", target_os = "none"),
+    allow(unsafe_code),
+    link_section = ".rwtext.rusty_zstd.worth_huffman_from"
+)]
 fn worth_huffman_from(freq: &[u32; 256], n: u32, len: usize) -> bool {
     if n == 0 {
         return true;
@@ -3547,6 +3616,11 @@ pub(crate) fn encode_literals_section(
 /// `pack_huff_section_append` built, and the three failures -- an empty
 /// piece, a stream over 65535 bytes, a header that cannot express `csize` --
 /// are the three they returned, tested in their order.
+#[cfg_attr(
+    all(feature = "esp32-iram", target_arch = "xtensa", target_os = "none"),
+    allow(unsafe_code),
+    link_section = ".rwtext.rusty_zstd.try_huff_section_append"
+)]
 fn try_huff_section_append(
     dst: &mut Vec<u8>,
     lit_type: u8,
@@ -3620,6 +3694,11 @@ fn try_huff_section_append(
     Some(hn + tree.len() + body_len)
 }
 
+#[cfg_attr(
+    all(feature = "esp32-iram", target_arch = "xtensa", target_os = "none"),
+    allow(unsafe_code),
+    link_section = ".rwtext.rusty_zstd.try_huff_section"
+)]
 fn try_huff_section(
     lit_type: u8,
     n_streams: u32,
