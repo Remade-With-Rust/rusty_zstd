@@ -1299,6 +1299,13 @@ pub(crate) fn optimal_table_log(max_log: u8, src_size: usize, max_symbol: usize)
 }
 
 /// FSE_normalizeCount (primary path + simple fallback).
+///
+/// The result always spends exactly `1 << table_log` slots: the format requires
+/// it (an FSE table description's probabilities fill the table), and
+/// `FseCTable::from_norm` cannot build anything else. Every present symbol
+/// keeps at least one slot, and every absent symbol gets none. If there are
+/// more present symbols than slots, there is no such distribution, and the
+/// answer is `Err`, which every caller takes as "no Compressed candidate".
 #[cfg(feature = "alloc")]
 #[inline(always)]
 pub(crate) fn normalize_count_into(
@@ -1371,34 +1378,109 @@ pub(crate) fn normalize_count_into(
     let norm_largest = || *unsafe { norm.get_unchecked(largest) };
     debug_assert!(largest < norm.len());
     if still.abs() >= i32::from(norm_largest().unsigned_abs()) / 2 && still < 0 {
-        // fallback: scale by table size
-        norm.fill(0);
-        let mut dist = 0i32;
-        for (&c, w_out) in count.iter().zip(norm.iter_mut()) {
-            if c == 0 {
-                continue;
-            }
-            let w = ((u64::from(c) << table_log) / u64::from(total)).max(1) as i16;
-            *w_out = w;
-            dist += i32::from(w);
-        }
-        let leftover = (1i32 << table_log) - dist;
-        debug_assert!(largest < norm.len());
-        #[allow(unsafe_code)]
-        unsafe {
-            let v = norm.get_unchecked_mut(largest);
-            *v = (i32::from(*v) + leftover) as i16;
-            if *v < 1 {
-                *v = 1;
-            }
-        }
-        return Ok(());
+        return normalize_by_table_size(count, table_log, total, largest, norm);
     }
     #[allow(unsafe_code)]
     let nl = unsafe { norm.get_unchecked_mut(largest) };
-    *nl = (i32::from(*nl) + still) as i16;
-    if *nl < 1 {
-        *nl = 1;
+    let before = i32::from(*nl);
+    let after = (before + still).max(1);
+    *nl = after as i16;
+    // The loop above spent `(1 << table_log) - still` slots (a "-1" takes
+    // one), so this is the table's total without another pass. It is off
+    // only when the clamp gives a slot to an absent symbol 0, which needs
+    // every present symbol "low" and exactly `1 << table_log` of them: no
+    // LL, ML, OF or weight alphabet is that large, so it is refused rather
+    // than built.
+    if (1i32 << table_log) - still - before.abs() + after != 1i32 << table_log {
+        return Err(Error::Corruption);
+    }
+    debug_assert_eq!(norm_slots(norm), 1 << table_log);
+    Ok(())
+}
+
+/// `normalize_count`'s fallback, for when correcting the largest symbol alone
+/// would take too much from it: scale every count by the table size, with a
+/// floor of one slot, and let the largest symbol absorb the difference.
+///
+/// When the floors claim more slots than the largest symbol holds (a flat
+/// top of common symbols over many rare ones, e.g. `[8 x 7, 1 x 8]` at log 5
+/// asks for 36 of 32), clamping it to one slot used to leave the table
+/// over-full. The surplus is taken back across all symbols instead. Rare on
+/// real data, so it is kept out of the inlined path.
+#[cfg(feature = "alloc")]
+#[cold]
+#[inline(never)]
+fn normalize_by_table_size(
+    count: &[u32],
+    table_log: u8,
+    total: u32,
+    largest: usize,
+    norm: &mut [i16],
+) -> Result<(), Error> {
+    norm.fill(0);
+    let mut dist = 0i32;
+    for (&c, w_out) in count.iter().zip(norm.iter_mut()) {
+        if c == 0 {
+            continue;
+        }
+        let w = ((u64::from(c) << table_log) / u64::from(total)).max(1) as i16;
+        *w_out = w;
+        dist += i32::from(w);
+    }
+    let leftover = (1i32 << table_log) - dist;
+    let mut surplus = 0;
+    if let Some(v) = norm.get_mut(largest) {
+        let adjusted = i32::from(*v) + leftover;
+        if adjusted >= 1 {
+            *v = adjusted as i16;
+        } else {
+            surplus = -leftover;
+        }
+    }
+    take_back_slots(norm, count, surplus)?;
+    debug_assert_eq!(norm_slots(norm), 1 << table_log);
+    Ok(())
+}
+
+/// Slots a normalised distribution spends: a "-1" (less than 1) takes one.
+#[cfg(feature = "alloc")]
+fn norm_slots(norm: &[i16]) -> i32 {
+    norm.iter().map(|&n| i32::from(n.unsigned_abs())).sum()
+}
+
+/// Take `surplus` slots back from a distribution that spends too many, one
+/// at a time, each from the symbol that loses the fewest bits by it.
+///
+/// A symbol seen `c` times in `n` of the table's `N` slots costs about
+/// `c * log2(N / n)` bits. Going down to `n - 1` slots adds
+/// `c * log2(n / (n - 1))`, which is `c / (n - 1/2)` to second order in
+/// `1 / n`. So the next slot comes from the symbol with the smallest
+/// `c / (2n - 1)`, compared in integers. Each step only raises that symbol's
+/// next price, so taking the cheapest slot every time is optimal for this
+/// sum of concave terms. Ties go to the lowest symbol, so the result is
+/// deterministic. No symbol goes below one slot, and if every present
+/// symbol is down to one, there are more symbols than slots: `Err`.
+#[cfg(feature = "alloc")]
+fn take_back_slots(norm: &mut [i16], count: &[u32], mut surplus: i32) -> Result<(), Error> {
+    while surplus > 0 {
+        let mut pick = None;
+        let (mut pick_c, mut pick_d) = (0u64, 1u64);
+        for (s, (&c, &n)) in count.iter().zip(norm.iter()).enumerate() {
+            if n <= 1 {
+                continue;
+            }
+            let d = 2 * n as u64 - 1;
+            // c / d < pick_c / pick_d, without division.
+            if pick.is_none() || u64::from(c) * pick_d < pick_c * d {
+                pick = Some(s);
+                (pick_c, pick_d) = (u64::from(c), d);
+            }
+        }
+        let s = pick.ok_or(Error::Corruption)?;
+        if let Some(n) = norm.get_mut(s) {
+            *n -= 1;
+        }
+        surplus -= 1;
     }
     Ok(())
 }
@@ -2705,5 +2787,90 @@ mod tests {
             }
         }
         assert!(checked > 3000 && refused > 1000, "{checked} {refused}");
+    }
+
+    /// NZ: `[8 x 7, 1 x 8]` (64 sequences, so log 5) used to normalise to
+    /// `[1, 4 x 6, 1 x 8]`, 33 slots of 32. The fallback's floors of one slot
+    /// asked for 36, and the largest symbol had only 3 to give back.
+    /// `from_norm` refused the result, so the encoder silently dropped the
+    /// Compressed candidate.
+    #[test]
+    fn fallback_flat_top_fills_the_table_exactly() {
+        let mut count = [8u32; 15];
+        count[7..].fill(1);
+        let total: u32 = count.iter().sum();
+        let log = optimal_table_log(9, total as usize, count.len() - 1);
+        assert_eq!((total, log), (64, 5));
+        for use_low in [false, true] {
+            let norm = normalize_count(&count, log, total, use_low).expect("normalise");
+            assert_eq!(norm[..], [3, 3, 3, 3, 4, 4, 4, 1, 1, 1, 1, 1, 1, 1, 1]);
+            let hdr = write_ncount(&norm, log).expect("header");
+            let (table, used) = read_ncount(&hdr, 35, 9).expect("description parses");
+            assert_eq!((table.accuracy_log, used), (5, hdr.len()));
+            FseCTable::from_norm(&norm, log).expect("table");
+        }
+    }
+
+    /// NZ: flat tops over rare symbols, at the table logs the encoder really
+    /// uses (`optimal_table_log` lowers them by sequence count). Every
+    /// distribution must fill its table exactly, keep every present symbol
+    /// and build. 0.5.6 over-filled at every LL, ML and OF log from 64
+    /// sequences up.
+    #[test]
+    fn normalised_tables_always_fill_exactly() {
+        let mut checked = 0u32;
+        for (max_sv, max_log) in [(35usize, 9u8), (52, 9), (31, 8)] {
+            for total in [
+                20u32, 31, 40, 63, 64, 100, 200, 512, 513, 700, 1024, 1025, 1500, 2048, 2049, 3000,
+            ] {
+                for k in 1..=16usize {
+                    for tiny in [1u32, 2, 4] {
+                        for z in (0..=max_sv + 1 - k).step_by(3) {
+                            let Some(rest) = total.checked_sub(z as u32 * tiny) else {
+                                continue;
+                            };
+                            if rest < 2 * k as u32 || k + z < 2 {
+                                continue;
+                            }
+                            let mut count = alloc::vec![0u32; max_sv + 1];
+                            for (i, c) in count.iter_mut().take(k).enumerate() {
+                                *c = rest / k as u32 + u32::from((i as u32) < rest % k as u32);
+                            }
+                            count[k..k + z].fill(tiny);
+                            let last = count.iter().rposition(|&c| c > 0).unwrap();
+                            let count = &count[..=last];
+                            let t: u32 = count.iter().sum();
+                            let log = optimal_table_log(max_log, t as usize, last);
+                            for use_low in [false, true] {
+                                let norm =
+                                    normalize_count(count, log, t, use_low).expect("feasible");
+                                assert_eq!(norm_slots(&norm), 1 << log, "{count:?} log {log}");
+                                for (&c, &n) in count.iter().zip(norm.iter()) {
+                                    assert_eq!(c == 0, n == 0, "{count:?} log {log}");
+                                }
+                                FseCTable::from_norm(&norm, log).expect("table");
+                                checked += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(checked > 10_000, "{checked}");
+    }
+
+    /// A description may give every offset code "less than 1": 32 of them
+    /// at log 5 fill the table exactly, and libzstd accepts it (in a
+    /// dictionary, for one). A check on the sum must count each "-1" as
+    /// one slot.
+    #[test]
+    fn all_less_than_one_fills_the_table() {
+        let norm = [-1i16; 32];
+        assert_eq!(norm_slots(&norm), 32);
+        FseCTable::from_norm(&norm, 5).expect("encode table");
+        FseTable::from_norm(&norm, 5, Kind::Offset).expect("decode table");
+        let hdr = write_ncount(&norm, 5).expect("header");
+        let (table, used) = read_ncount(&hdr, 31, 8).expect("description parses");
+        assert_eq!((table.accuracy_log, used), (5, hdr.len()));
     }
 }
