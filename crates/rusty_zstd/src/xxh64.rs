@@ -466,9 +466,8 @@ fn stripes_scalar(input: &[u8], v: &mut [u64; 4]) -> usize {
     //
     // Unrolled where 64-bit arithmetic is native: 64-bit targets, and wasm32,
     // whose pointers are 32 bits but whose `i64` multiply is one instruction.
-    // On a 32-bit core each stripe's 64-bit
-    // multiplies expand to long sequences, so the four copies cost about 2 KB
-    // of code. Where that code runs from a small flash cache (the classic
+    // On a 32-bit core each stripe's 64-bit multiplies expand to long
+    // sequences, so the four copies cost about 2 KB of code. Where that code runs from a small flash cache (the classic
     // ESP32: ~20 KB effective, ~4 us a miss) the footprint costs more than the
     // loop overhead it saves. Same arithmetic in the same order either way.
     #[cfg(any(target_pointer_width = "64", target_family = "wasm"))]
