@@ -6,6 +6,13 @@ based on [Keep a Changelog](https://keepachangelog.com/); this project uses
 
 ## [Unreleased]
 
+### Pending -- four pull requests by @rickeyski (#67-#70)
+
+- The sequence loop in AArch64 assembly (#68): on a Raspberry Pi 5 and on Graviton 4 and 5,
+  large inputs decode in 44% to 70% of 0.5.9's time, ahead of C zstd 1.6.0.
+- Less work building the decoder's tables (#69), a cheaper first block at level 1 (#70), and
+  the checksum in the ESP32's instruction RAM (#67). Compressed output is unchanged.
+
 ### Released -- 0.5.9 (2026-12-26): less work per message on the ESP32, three pull requests by @rickeyski (#64-#66)
 
 - The predefined sequence tables are built at compile time, so `no_std` builds no longer

@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+Four pull requests by [@rickeyski](https://github.com/rickeyski) (#67 to #70). Thank you. The
+times below are @rickeyski's. Compressed output is unchanged.
+
+### Performance
+
+- *(decode)* the sequence loop in AArch64 assembly (#68), for Linux, macOS and Android with
+  `std`. Large inputs decode in 49% to 70% of 0.5.9's time on a Raspberry Pi 5 and 44% to 63%
+  on Graviton 4 and 5, which is 0.70 to 0.96 of C zstd 1.6.0's. Not timed on Apple chips.
+  Windows on Arm and bare metal keep the Rust loop
+- *(decode)* less work preparing each block: the literal buffer and the Huffman tables are no
+  longer cleared before they are overwritten, and the table loops are tighter (#69). On top of
+  #68, up to 4% less time on Graviton and up to 2% on a Raspberry Pi 5
+- *(encode)* the first block at level 1 skips a repeat check that can only hit in a run of one
+  byte (#70). 1% to 3% less time for messages of 100 B to 4 KiB on a Raspberry Pi 5
+- *(esp32)* `esp32-iram` also runs the frame checksum from instruction RAM (#67, #62). About
+  2% to 3% less time on a classic ESP32, for 3 KB more, now about 78 KB
+
 ## [0.5.9](https://github.com/Remade-With-Rust/rusty_zstd/compare/rusty_zstd-v0.5.8...rusty_zstd-v0.5.9) - 2026-12-26
 
 Three pull requests by [@rickeyski](https://github.com/rickeyski) (#64 to #66), who also timed
