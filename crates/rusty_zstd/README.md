@@ -95,7 +95,7 @@ rusty_zstd = { version = "0.5", default-features = false, features = ["alloc", "
 | Feature | Moves | Instruction RAM |
 |---|---|---|
 | `esp32-iram-small` | the five largest level 1 functions | about 36 KB |
-| `esp32-iram` | the level 1-3 compression path | about 75 KB |
+| `esp32-iram` | the level 1-3 compression path and the frame checksum | about 78 KB |
 
 Sizes are from a firmware built with `opt-level = "s"` and fat LTO.
 [@rickeyski](https://github.com/rickeyski) timed 0.5.8 with each feature on a

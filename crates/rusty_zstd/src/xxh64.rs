@@ -359,6 +359,11 @@ fn vec_arm_enabled() -> bool {
 /// very end of a whole-buffer hash, so a call is free where the duplication is
 /// not. Correctness is unaffected -- it is still one source function.
 #[inline(never)]
+#[cfg_attr(
+    all(feature = "esp32-iram", target_arch = "xtensa", target_os = "none"),
+    allow(unsafe_code),
+    link_section = ".rwtext.rusty_zstd.finish_tail"
+)]
 fn finish_tail(mut tail: &[u8], mut acc: u64, total: u64) -> u64 {
     // THE BOUND THAT EVERY TRIP COUNT BELOW RESTS ON, asserted rather than
     // assumed. Both callers hand over a sub-stripe remainder: `finish` passes
@@ -513,6 +518,11 @@ fn stripes_scalar(input: &[u8], v: &mut [u64; 4]) -> usize {
 /// slice they were handed, so INSIDE here LLVM can see the bound and the
 /// slicing costs nothing; outside, it could not.
 #[inline]
+#[cfg_attr(
+    all(feature = "esp32-iram", target_arch = "xtensa", target_os = "none"),
+    allow(unsafe_code),
+    link_section = ".rwtext.rusty_zstd.stripes_all"
+)]
 fn stripes_all<'a>(input: &'a [u8], v: &mut [u64; 4]) -> &'a [u8] {
     // The hybrid takes whole 256-byte tiles and reports its count; the scalar
     // walk resumes from there. Under one tile the hybrid declines and the
@@ -542,6 +552,11 @@ fn stripes_all<'a>(input: &'a [u8], v: &mut [u64; 4]) -> &'a [u8] {
 /// 281_364**. A subset that grows because code moved INTO it is not a
 /// regression. The fold runs once per hash, so the call is free.
 #[inline(never)]
+#[cfg_attr(
+    all(feature = "esp32-iram", target_arch = "xtensa", target_os = "none"),
+    allow(unsafe_code),
+    link_section = ".rwtext.rusty_zstd.combine"
+)]
 fn combine(v1: u64, v2: u64, v3: u64, v4: u64) -> u64 {
     let acc = v1
         .rotate_left(1)
@@ -652,6 +667,11 @@ impl Xxh64 {
     }
 
     /// Absorb more bytes.
+    #[cfg_attr(
+        all(feature = "esp32-iram", target_arch = "xtensa", target_os = "none"),
+        allow(unsafe_code),
+        link_section = ".rwtext.rusty_zstd.xxh64_update"
+    )]
     pub fn update(&mut self, mut data: &[u8]) {
         self.total = self.total.wrapping_add(data.len() as u64);
         // 4.81 BRICK 7: the BRICK 4 finding again, on the writing side. An
@@ -745,6 +765,11 @@ impl Xxh64 {
     }
 
     /// Current digest of all bytes absorbed so far.
+    #[cfg_attr(
+        all(feature = "esp32-iram", target_arch = "xtensa", target_os = "none"),
+        allow(unsafe_code),
+        link_section = ".rwtext.rusty_zstd.xxh64_digest"
+    )]
     pub fn digest(&self) -> u64 {
         // 4.81 BRICK 4: `buf_len` is 0..=31 by construction -- `update` drains
         // the buffer the instant it reaches 32 -- but nothing in the TYPE says
