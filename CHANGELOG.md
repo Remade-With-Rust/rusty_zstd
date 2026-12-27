@@ -6,7 +6,7 @@ based on [Keep a Changelog](https://keepachangelog.com/); this project uses
 
 ## [Unreleased]
 
-### Pending -- four pull requests by @rickeyski (#67-#70)
+### Released -- 0.5.10 (2026-12-27): fast decoding on 64-bit ARM, four pull requests by @rickeyski (#67-#70)
 
 - The sequence loop in AArch64 assembly (#68): on a Raspberry Pi 5 and on Graviton 4 and 5,
   large inputs decode in 44% to 70% of 0.5.9's time, ahead of C zstd 1.6.0.

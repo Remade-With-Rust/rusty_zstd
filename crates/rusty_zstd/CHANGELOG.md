@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.10](https://github.com/Remade-With-Rust/rusty_zstd/compare/rusty_zstd-v0.5.9...rusty_zstd-v0.5.10) - 2026-12-27
+
 Four pull requests by [@rickeyski](https://github.com/rickeyski) (#67 to #70). Thank you. The
 times below are @rickeyski's. Compressed output is unchanged.
 
