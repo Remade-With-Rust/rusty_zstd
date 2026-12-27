@@ -383,9 +383,17 @@ impl<'a> SeqBits<'a> {
 
     /// Unread bits in the whole stream, or below 0 past its start.
     #[cfg(all(
-        target_arch = "x86_64",
+        any(
+            all(target_arch = "x86_64", feature = "std"),
+            all(
+                target_arch = "aarch64",
+                target_endian = "little",
+                target_feature = "neon",
+                feature = "std",
+                not(windows)
+            )
+        ),
         target_pointer_width = "64",
-        feature = "std",
         not(miri)
     ))]
     #[inline(always)]
@@ -397,9 +405,17 @@ impl<'a> SeqBits<'a> {
     /// Go to where `bits` are unread, no more than now; `false` if that is past
     /// the start. The stream has at least 8 bytes.
     #[cfg(all(
-        target_arch = "x86_64",
+        any(
+            all(target_arch = "x86_64", feature = "std"),
+            all(
+                target_arch = "aarch64",
+                target_endian = "little",
+                target_feature = "neon",
+                feature = "std",
+                not(windows)
+            )
+        ),
         target_pointer_width = "64",
-        feature = "std",
         not(miri)
     ))]
     #[inline(always)]

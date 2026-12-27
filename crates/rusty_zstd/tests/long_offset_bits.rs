@@ -23,8 +23,9 @@
 //! it, in both sequence loops; this pins that, end to end and with distinct
 //! bits, so a bit read from the wrong refill shows up as a wrong byte. The
 //! default run takes the assembly loop on x86-64 hosts with BMI2 and SSSE3
-//! and the Rust loop everywhere else; with `bench-arms`, `rust_loop_only`
-//! also runs the Rust loop on those hosts.
+//! and on AArch64 hosts (Linux, macOS, Android), and the Rust loop everywhere
+//! else; with `bench-arms`, `rust_loop_only` also runs the Rust loop on those
+//! hosts.
 //!
 //! The literals are Raw because the assembly loop reads whole 8-byte words
 //! and starts only where its first one lies `PASS_BYTES` (14) or more into

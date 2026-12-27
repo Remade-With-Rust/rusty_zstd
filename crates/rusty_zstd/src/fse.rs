@@ -138,9 +138,17 @@ pub fn take_d6_spread() -> [u64; 3] {
 
 impl FseView<'_> {
     #[cfg(all(
-        target_arch = "x86_64",
+        any(
+            all(target_arch = "x86_64", feature = "std"),
+            all(
+                target_arch = "aarch64",
+                target_endian = "little",
+                target_feature = "neon",
+                feature = "std",
+                not(windows)
+            )
+        ),
         target_pointer_width = "64",
-        feature = "std",
         not(miri)
     ))]
     #[inline(always)]

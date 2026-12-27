@@ -59,7 +59,7 @@ jobs:
           echo 'poison check ok: the gate fails when the arms are forced scalar'
       # Long offsets (58 extra bits in one sequence). The `Test` step decodes
       # them with the assembly sequence loop on these runners; this runs the
-      # Rust loop that every other target uses.
+      # Rust loop, which every target without the assembly uses.
       - name: Long offsets in the Rust sequence loop
         run: cargo test -p rusty_zstd --release --features bench-arms --test long_offset_bits
       # ENV ARMS (issue #33). The plain `Test` step above proves the RZSTD_*

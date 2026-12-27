@@ -810,7 +810,7 @@ pub(crate) fn decode_sequences(
         };
     }
     crate::kreach::miss(crate::kreach::K_DEC_SEQ);
-    decode_sequences_inner::<false>(
+    decode_sequences_inner::<SEQASM_BASELINE>(
         src,
         literals,
         out,
@@ -822,6 +822,18 @@ pub(crate) fn decode_sequences(
         frame_skipped,
     )
 }
+
+/// `seqasm.rs` without a twin: its AArch64 loop needs nothing beyond what the
+/// target already has (the module's gate), so the one body may use it.
+const SEQASM_BASELINE: bool = cfg!(all(
+    target_arch = "aarch64",
+    target_endian = "little",
+    target_feature = "neon",
+    feature = "std",
+    not(windows),
+    target_pointer_width = "64",
+    not(miri)
+));
 
 /// The AVX2-compiled twin. Everything `decode_sequences_inner` does -- including
 /// the 16- and 32-byte fixed-width copies -- is emitted with AVX2 available.
@@ -1749,9 +1761,17 @@ fn decode_sequences_inner<const ASM: bool>(
         }};
     }
     #[cfg(all(
-        target_arch = "x86_64",
+        any(
+            all(target_arch = "x86_64", feature = "std"),
+            all(
+                target_arch = "aarch64",
+                target_endian = "little",
+                target_feature = "neon",
+                feature = "std",
+                not(windows)
+            )
+        ),
         target_pointer_width = "64",
-        feature = "std",
         not(miri)
     ))]
     // Not with a window below the smallest offset it copies, a stream shorter
@@ -1781,9 +1801,17 @@ fn decode_sequences_inner<const ASM: bool>(
     };
     while rem != 0 {
         #[cfg(all(
-            target_arch = "x86_64",
+            any(
+                all(target_arch = "x86_64", feature = "std"),
+                all(
+                    target_arch = "aarch64",
+                    target_endian = "little",
+                    target_feature = "neon",
+                    feature = "std",
+                    not(windows)
+                )
+            ),
             target_pointer_width = "64",
-            feature = "std",
             not(miri)
         ))]
         if let Some(c) = fast.as_mut() {
@@ -1797,7 +1825,8 @@ fn decode_sequences_inner<const ASM: bool>(
                 (c.ll, c.ml, c.of) = (ll_w, ml_w, of_w);
                 c.set_reps(reps);
                 // SAFETY: `ASM` is set only by the twin that runs under a BMI2
-                // check, and `seqasm_on` checks SSSE3. `enter` made a full
+                // check, and `seqasm_on` checks SSSE3; on AArch64 by the one
+                // body, whose target has everything the loop uses. `enter` made a full
                 // reader from the stream's position; the entries are these
                 // tables'; the block's reserve leaves `op_end + 64` writable;
                 // `lit_p` never passes the literals' end, with `LIT_PAD` more
@@ -2670,9 +2699,17 @@ pub fn set_seqasm_arm(on: bool) {
     );
 }
 #[cfg(all(
-    target_arch = "x86_64",
+    any(
+        all(target_arch = "x86_64", feature = "std"),
+        all(
+            target_arch = "aarch64",
+            target_endian = "little",
+            target_feature = "neon",
+            feature = "std",
+            not(windows)
+        )
+    ),
     target_pointer_width = "64",
-    feature = "std",
     not(miri)
 ))]
 #[inline(always)]
@@ -2681,7 +2718,13 @@ fn seqasm_on() -> bool {
     if SEQASM_ARM.load(core::sync::atomic::Ordering::Relaxed) != 1 {
         return false;
     }
-    crate::simd::has_ssse3()
+    #[cfg(target_arch = "x86_64")]
+    let on = crate::simd::has_ssse3();
+    // Advanced SIMD is part of the target (the module's gate), so nothing to
+    // ask at run time.
+    #[cfg(target_arch = "aarch64")]
+    let on = true;
+    on
 }
 /// D9 arm: history prefetch in the sequence loop.
 pub fn set_prefetch_arm(on: bool) {
