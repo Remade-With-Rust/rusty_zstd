@@ -26,6 +26,11 @@ times below are @rickeyski's. Compressed output is unchanged.
 - *(esp32)* `esp32-iram` also runs the frame checksum from instruction RAM (#67, #62). About
   2% to 3% less time on a classic ESP32, for 3 KB more, now about 78 KB
 
+Our own counts on x86-64, against 0.5.9: 2% to 3% fewer instructions to decode large inputs,
+and 1.5% to 6% fewer to compress 100 B to 4 KiB at level 1. **Level 3 takes 0.1% to 0.3% more**
+there: the compiler arranges an unchanged function differently. 30,000 compressed outputs are
+identical, and 57,900 damaged frames are accepted or refused exactly as before.
+
 ## [0.5.9](https://github.com/Remade-With-Rust/rusty_zstd/compare/rusty_zstd-v0.5.8...rusty_zstd-v0.5.9) - 2026-12-26
 
 Three pull requests by [@rickeyski](https://github.com/rickeyski) (#64 to #66), who also timed
