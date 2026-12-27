@@ -257,8 +257,10 @@ impl HuffmanTable {
         let want = self.table.len().max(1usize << FAST_TABLELOG);
         let have = self.table.len();
         crate::grow::grow(&mut self.table, want - have)?;
-        self.table_x2.clear();
-        crate::grow::grow(&mut self.table_x2, want)?;
+        // The old entries stay: `x2_from_x1_into` overwrites every one.
+        self.table_x2.truncate(want);
+        let kept = self.table_x2.len();
+        crate::grow::grow(&mut self.table_x2, want - kept)?;
         let (table, table_log) = upsample_dtable(core::mem::take(&mut self.table), self.max_bits);
         #[cfg(feature = "profile")]
         {
@@ -1364,9 +1366,11 @@ pub(crate) fn table_from_weights(
     let table_x2 = if want_x2 {
         #[cfg(feature = "profile")]
         X2_STATS[0].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        // The old entries stay: `x2_from_x1_into` overwrites every one.
         let mut rec_x2 = rec_x2;
-        rec_x2.clear();
-        crate::grow::grow(&mut rec_x2, table.len())?;
+        rec_x2.truncate(table.len());
+        let kept = rec_x2.len();
+        crate::grow::grow(&mut rec_x2, table.len() - kept)?;
         x2_from_x1_into(rec_x2, &table, table_log)
     } else {
         // Hand the (possibly pooled) buffer straight back rather than filling it.
@@ -1630,12 +1634,23 @@ fn x2_from_x1_into(recycle: Vec<u32>, table: &[u16], table_log: u8) -> Vec<u32> 
     let n = table.len();
     let log = u32::from(table_log);
     debug_assert_eq!(n, 1usize << log);
+    // Every slot is written below (or the table emptied), so only what the
+    // buffer grows by needs zeros: a recycled table is the same size, and
+    // `clear` + `resize` stored 8 KiB of zeros a build.
     let mut out = recycle;
-    out.clear();
+    out.truncate(n);
+    out.resize(n, 0);
     // Filled run by run. A code of `n1` bits owns `2^(log - n1)` consecutive
     // slots; they share the first symbol and differ only in the bits after
     // it, which index the table at stride `2^n1`. Deciding all of that again
     // for each of 2,048 slots was most of this function.
+    //
+    // Each run is written through a slice of its own, the second symbol
+    // found by a running index: with `push` and `step_by(..).take(..)` the
+    // loop kept a capacity check and the iterator's count. Decoding 100 MiB
+    // of JSON from level 1 this took 31M instructions, now 18M (x86-64,
+    // with the Rust Huffman loop, which every other target uses).
+    let mask = n.wrapping_sub(1);
     let mut at = 0usize;
     while let Some(&e1) = table.get(at) {
         let n1 = u32::from(e1 >> 8);
@@ -1647,19 +1662,28 @@ fn x2_from_x1_into(recycle: Vec<u32>, table: &[u16], table_log: u8) -> Vec<u32> 
         // the second symbol and ADDS its length to the first's: the pair is
         // one shift and one add. It fits while its length is <= `leftover`.
         let limit = (leftover + 1) << 8;
-        // `table` is complete, so `at` is always the start of a run and the
-        // take()s bound a malformed one rather than indexing past it.
-        for &e2 in table.iter().step_by(1usize << n1).take(run) {
-            let e2 = u32::from(e2);
-            out.push(if e2 < limit {
+        // `table` is complete, so `at` is always the start of a run that ends
+        // inside it. Were it not, no X2 table: `use_x2` wants the two tables
+        // the same size.
+        let Some(slots) = out.get_mut(at..at + run) else {
+            out.clear();
+            return out;
+        };
+        let stride = 1usize << n1;
+        let mut second = 0usize;
+        for slot in slots.iter_mut() {
+            // Below `n` for a complete table; the mask keeps a malformed one
+            // in bounds too.
+            let e2 = table.get(second & mask).map_or(0, |&e| u32::from(e));
+            second += stride;
+            *slot = if e2 < limit {
                 first + (e2 << 8) + (2 << 24)
             } else {
                 first + (1 << 24)
-            });
+            };
         }
         at += run;
     }
-    debug_assert_eq!(out.len(), n);
     out
 }
 

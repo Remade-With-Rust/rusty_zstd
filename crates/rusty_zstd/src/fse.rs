@@ -335,6 +335,12 @@ impl<const N: usize> Spread<N> {
     /// Every state's entry: its symbol, and the next of that symbol's states.
     /// The two shifts say which byte of the entry has the bit count and which
     /// the symbol.
+    ///
+    /// A plain loop over the sized table, not `extend` over a closure: LLVM
+    /// outlined that as the iterator's `fold`, with the walk's position and
+    /// the log behind pointers, loaded and stored for every state, and the
+    /// entry packed into a `u32` and taken apart again (32 instructions a
+    /// state on x86-64, against 21 here).
     #[inline(always)]
     fn number_states<const BITS: u32, const SYMBOL: u32>(
         &mut self,
@@ -342,27 +348,40 @@ impl<const N: usize> Spread<N> {
         log: u32,
         back: usize,
     ) {
-        let mask = (1usize << log) - 1;
+        let size = 1usize << log;
+        let mask = size - 1;
+        // `build` reserved `size`: no allocation here.
+        table.resize(
+            size,
+            FseEntry {
+                num_bits: 0,
+                symbol: 0,
+                baseline_x4: 0,
+            },
+        );
         let mut at = 0;
-        table.extend((0..1usize << log).map(|_| {
+        for entry in table.iter_mut() {
             let symbol = self.order[at & 511];
             at = (at + back) & mask;
             let next = &mut self.next[usize::from(symbol) % N];
             let state = u32::from(*next);
             *next += 1;
-            // `| 1` says "not 0" without a test. The baseline, `(state << bits)
-            // - size`, is built where it goes, in the top half.
+            // `| 1` says "not 0" without a test. `state << bits` is in
+            // `size..2 * size`, so the baseline fits 14 bits, times 4 in 16.
             let bits = log - (state | 1).ilog2();
-            let w = (state << (bits + 18))
-                .wrapping_sub(1 << (log + 18))
-                .wrapping_add(bits << BITS)
-                | u32::from(symbol) << SYMBOL;
-            FseEntry {
-                num_bits: w as u8,
-                symbol: (w >> 8) as u8,
-                baseline_x4: (w >> 16) as u16,
-            }
-        }));
+            let baseline_x4 = ((state << bits).wrapping_sub(1 << log) << 2) as u16;
+            let (low, high) = if BITS == 0 {
+                (bits as u8, symbol)
+            } else {
+                (symbol, bits as u8)
+            };
+            debug_assert!(SYMBOL == BITS ^ 8);
+            *entry = FseEntry {
+                num_bits: low,
+                symbol: high,
+                baseline_x4,
+            };
+        }
     }
 }
 

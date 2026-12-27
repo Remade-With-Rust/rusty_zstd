@@ -603,9 +603,16 @@ fn decode_huff_streams(
     // ~147 MB of allocation traffic. The buffer is fully overwritten before
     // use, so recycling is free: `resize` keeps the allocation once capacity
     // suffices, which it does after the first block.
+    //
+    // Only what the buffer grows by is zeroed. It comes back holding the
+    // last block's literals, and every decoder below writes all `regen`
+    // bytes before it returns `Ok` (`huffman_decoders_write_every_literal`),
+    // so the old bytes are never read. `clear` + `resize` stored up to
+    // 128 KiB of zeros per block.
     let mut out = recycle;
-    out.clear();
-    grow(&mut out, regen as usize + LIT_PAD)?;
+    out.truncate(regen as usize);
+    let kept = out.len();
+    grow(&mut out, regen as usize + LIT_PAD - kept)?;
     out.resize(regen as usize, 0);
     if n_streams == 1 {
         table.decode_stream(src, &mut out)?;
@@ -4092,5 +4099,97 @@ mod tests {
             let (code, extra) = of_code(v);
             assert_eq!(of_code_nb(v), (u32::from(code), extra), "offset value {v}");
         }
+    }
+
+    /// The recycled literal buffer keeps the last block's bytes, and only its
+    /// growth is zeroed (`decode_huff_streams`), so every Huffman decoder must
+    /// write every literal before it returns `Ok`. Decode each section into
+    /// buffers holding two different patterns, whole and corrupted, with every
+    /// table kind and Huffman decoder: the results must agree.
+    #[test]
+    fn huffman_decoders_write_every_literal() {
+        use crate::huffman::{self, Tables};
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let sizes = [
+            6usize, 7, 9, 10, 11, 13, 17, 33, 64, 255, 256, 257, 700, 1000, 3000, 5000, 11_999,
+            12_000, 20_000, 40_000, 65_536, 131_072,
+        ];
+        let mut sections = 0;
+        for &n in &sizes {
+            // Skewed alphabets of a few to ~100 symbols, so that tables of
+            // every depth and both X1 and X2 entries turn up.
+            for spread in [1u32, 3, 6, 12] {
+                let lits: Vec<u8> = (0..n)
+                    .map(|_| {
+                        let r = next();
+                        let rank = (r.trailing_zeros() * spread / 4).min(90);
+                        b' ' + rank as u8 + (r >> 62) as u8
+                    })
+                    .collect();
+                let Ok((sec, _)) = huffman::encode_literals_section(&lits, None) else {
+                    continue;
+                };
+                if sec[0] & 3 != 2 {
+                    continue;
+                }
+                let mut r = Reader::new(&sec);
+                let (_, regen, csize, n_streams) = parse_lit_header(&mut r).unwrap();
+                let section = r.take(csize as usize).unwrap();
+                sections += 1;
+                for arm in [255u8, 0, 11, 12, 13] {
+                    crate::hufasm::set_hufasm_arm(arm);
+                    let auto = huffman::tables_for(regen as usize, csize as usize);
+                    for tables in [auto, Tables::X1, Tables::X2] {
+                        for flip in 0..9 {
+                            let mut section = section.to_vec();
+                            if flip > 0 {
+                                let at = (next() as usize) % section.len();
+                                section[at] ^= 1 << (next() % 8);
+                            }
+                            let Ok((table, tree)) = huffman::read_table(None, &section, tables)
+                            else {
+                                continue;
+                            };
+                            let body = &section[tree..];
+                            let decode = |fill: u8, len: usize| {
+                                decode_huff_streams(vec![fill; len], &table, body, regen, n_streams)
+                            };
+                            let full = regen as usize + LIT_PAD;
+                            let a = decode(0xA5, full);
+                            for b in [
+                                decode(0x5A, full),
+                                decode(0x5A, regen as usize / 2),
+                                decode(0, 0),
+                            ] {
+                                match (&a, &b) {
+                                    (Ok(a), Ok(b)) => {
+                                        assert_eq!(a, b, "n {n} arm {arm} {tables:?} flip {flip}")
+                                    }
+                                    (Err(_), Err(_)) => {}
+                                    _ => {
+                                        panic!("n {n} arm {arm} {tables:?} flip {flip}: Ok and Err")
+                                    }
+                                }
+                            }
+                            if flip == 0 {
+                                assert_eq!(
+                                    a.as_deref().ok(),
+                                    Some(&lits[..]),
+                                    "n {n} arm {arm} {tables:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        crate::hufasm::set_hufasm_arm(0);
+        assert!(sections > 60, "only {sections} Huffman sections");
     }
 }
