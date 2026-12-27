@@ -1,4 +1,5 @@
-//! The sequence loop's common case in x86-64 assembly (BMI2).
+//! The sequence loop's common case in x86-64 assembly (BMI2), and in AArch64
+//! assembly, block for block the same.
 //!
 //! WHY ASSEMBLY. The Rust loop does what this one does, but its reader, table
 //! entries and cursors are more than LLVM will keep in registers: it parks the
@@ -20,8 +21,9 @@
 //! TWO BODIES. A sequence whose lengths are both short takes the first one,
 //! 62 instructions and one copy of each kind. Any other has a second,
 //! which reads the lengths' extra bits and copies 64 match bytes at once, not
-//! 32. One body for both was 1.3% slower on average and 4% on nci: its length
-//! tests came after the copies, for sequences whose entries had settled them.
+//! 32. One body for both was 1.3% slower on average and 4% on nci (x86-64):
+//! its length tests came after the copies, for sequences whose entries had
+//! settled them.
 //!
 //! So no bound is decided here that the Rust loop does not also decide, and
 //! no error is reported from here except that last one.
@@ -146,6 +148,7 @@ pub(crate) const PASS_BYTES: usize = 14;
 ///   `base..op` is initialised;
 /// * `lit <= lit_end` and `lit..lit_end + 16` is readable;
 /// * `after >= 1`, and no repeat offset is 0.
+#[cfg(target_arch = "x86_64")]
 #[allow(unsafe_code)]
 pub(crate) unsafe fn run(ctx: &mut Ctx) -> Exit {
     use core::mem::offset_of;
@@ -524,7 +527,429 @@ pub(crate) unsafe fn run(ctx: &mut Ctx) -> Exit {
         );
     }
     #[cfg(test)]
-    tests::EXITS[status as usize].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    tests::note(status as usize);
+    match status {
+        0 => Exit::Stopped,
+        1 => Exit::Pending,
+        _ => Exit::Corrupt,
+    }
+}
+
+/// Decode and copy sequences until something needs the Rust loop: the AArch64
+/// twin of the x86-64 loop above, block for block, with its labels, its
+/// [`Ctx`] and its exits.
+///
+/// # Safety
+///
+/// As for the x86-64 loop, except the CPU: Advanced SIMD and unaligned
+/// loads and stores are part of every target this is built for (the
+/// module's gate: hosted, little-endian, not Windows).
+#[cfg(target_arch = "aarch64")]
+#[allow(unsafe_code)]
+pub(crate) unsafe fn run(ctx: &mut Ctx) -> Exit {
+    use core::mem::offset_of;
+    let status: u64;
+    // REGISTERS, for the whole loop:
+    //   w3 w4 w5    the LL, ML and OF table entries
+    //   x1  word    w2  avail, exact (x86 keeps only its low byte)
+    //   x6  ip      x7  op       x8  literals     x0  ctx
+    //   x9  litlen  x10 matchlen x11 offset       x30 the next `op`
+    //   x12 x13 x14 scratch     w15 sequences after this one
+    //   x16 x17 x20 the LL, ML and OF tables
+    //   x21 lit_end x22 op_end   x23 base   x24 ip_min   w25 far
+    //   x26 CODES   x27 REPEAT   x28 all ones   v1 offset history
+    // The limits and tables live in registers here: x86-64 has too few, and
+    // reads them from `ctx`. Reading n bits is `avail -= n`, the word shifted
+    // right by `avail`, then the bits above n cleared with `-1 << n`: `lsl`
+    // and `lsr` by a register take its low six bits, which in an entry are
+    // its bit count. `sub ..., uxtb` subtracts an entry's low byte alone.
+    // SAFETY: the caller keeps `run`'s contract, which bounds every address
+    // the loop forms: the reader inside the payload, entries inside their
+    // tables, 16 bytes past `lit_end`, 64 past `op_end`, matches at or above
+    // `base`. Every register it writes is an output here, and it uses no stack.
+    unsafe {
+        core::arch::asm!(
+            "ldr x1, [x0, #{word}]",
+            "ldr w2, [x0, #{avail}]",
+            "ldr x6, [x0, #{ip}]",
+            "ldr x7, [x0, #{op}]",
+            "ldr x8, [x0, #{lit}]",
+            "ldr w3, [x0, #{ll}]",
+            "ldr w4, [x0, #{ml}]",
+            "ldr w5, [x0, #{of}]",
+            "ldr w15, [x0, #{after}]",
+            "ldr q1, [x0, #{reps}]",
+            "ldr x16, [x0, #{ll_tab}]",
+            "ldr x17, [x0, #{ml_tab}]",
+            "ldr x20, [x0, #{of_tab}]",
+            "ldr x21, [x0, #{lit_end}]",
+            "ldr x22, [x0, #{op_end}]",
+            "ldr x23, [x0, #{base}]",
+            "ldr x24, [x0, #{ip_min}]",
+            "ldr w25, [x0, #{far}]",
+            // Bit 63 of x25 (only w25 is compared): prefetch the output, for
+            // windows up to 4 MiB. See the fast path.
+            "cmp w25, #0x400, lsl #12",
+            "cset x13, lo",
+            "orr x25, x25, x13, lsl #63",
+            "mov x28, #-1",
+            ".p2align 6",
+            "2:",
+            // Offset value: the code's extra bits less `-1 << code`, which is
+            // a one above them.
+            "sub w2, w2, w5, uxtb",
+            "lsr x11, x1, x2",
+            "lsl x12, x28, x5",
+            "bic x11, x11, x12",
+            "sub w11, w11, w12",
+            // Both lengths short? Then the codes are the lengths.
+            "and w12, w3, w4",
+            "tbz w12, #15, 20f",
+            "ubfx w9, w3, #8, #7",
+            "ubfx w10, w4, #8, #7",
+            "add w10, w10, #3",
+            // Next states, looked up at once: LL, ML, OF.
+            "sub w2, w2, w3, uxtb",
+            "lsr x12, x1, x2",
+            "lsl x13, x28, x3",
+            "bic x12, x12, x13",
+            "add x13, x16, x3, lsr #16",
+            "ldr w3, [x13, x12, lsl #2]",
+            "sub w2, w2, w4, uxtb",
+            "lsr x12, x1, x2",
+            "lsl x13, x28, x4",
+            "bic x12, x12, x13",
+            "add x13, x17, x4, lsr #16",
+            "ldr w4, [x13, x12, lsl #2]",
+            "lsr w13, w5, #8",
+            "sub w2, w2, w13, uxtb",
+            "lsr x12, x1, x2",
+            "lsl x14, x28, x13",
+            "bic x12, x12, x14",
+            "add x14, x20, x5, lsr #16",
+            "ldr w5, [x14, x12, lsl #2]",
+            // Refill: drop whole consumed bytes.
+            "add x6, x6, x2, lsr #3",
+            "ldr x1, [x6, #-7]!",
+            "orr w2, w2, #56",
+            // Offset, and its place in the history.
+            "subs w11, w11, #3",
+            "b.ls 30f",
+            "4:",
+            "fmov s0, w11",
+            "zip1 v1.4s, v0.4s, v1.4s",
+            "5:",
+            // The Cortex-A76 seems to write a run of missed lines without
+            // allocating them (write streaming): its counters showed a match
+            // that read recent output missing L2. Taking the line two ahead
+            // for writing keeps the output cached. Paired against this loop
+            // without it, large frames with windows of at most 4 MiB decode
+            // in 8-23% less time on a Pi 5, and within 3% either way on
+            // Graviton 4 and 5. Above 4 MiB it is off: in short sweeps of an
+            // earlier version it cost Graviton 4 2-5% on nested JSON at level
+            // 19, and gained 0-4% on the Pi and Graviton 3. The long copies
+            // of the other path never take it.
+            "tbz x25, #63, 3f",
+            "prfm pstl1keep, [x7, #128]",
+            "3:",
+            // 16 literal bytes, needed or not: `lit` and `op` allow it.
+            "ldr q0, [x8]",
+            "str q0, [x7]",
+            "add x8, x8, x9",
+            "add x7, x7, x9",
+            // x7 = where the match goes, x30 = the next `op`.
+            "add x30, x7, x10",
+            "cmp x8, x21",
+            "b.hi 40f",
+            "cmp x30, x22",
+            "b.hi 40f",
+            "sub w12, w11, #16",
+            "cmp w12, w25",
+            "b.hi 45f",
+            "sub x14, x7, x11",
+            // SIGNED: with the output at a low address a far offset wraps below 0.
+            "cmp x14, x23",
+            "b.lt 40f",
+            "ldr q0, [x14]",
+            "str q0, [x7]",
+            "ldr q0, [x14, #16]",
+            "str q0, [x7, #16]",
+            "7:",
+            "mov x7, x30",
+            "subs w15, w15, #1",
+            "b.eq 8f",
+            "cmp x6, x24",
+            "b.hs 2b",
+            "8:",
+            "mov x12, #0",
+            "b 90f",
+            // Repeat codes: w11 = history slot 0..2 less two, plus one when
+            // there are no literals. Slot 3 is "slot 0, minus one".
+            "30:",
+            "add w11, w11, #2",
+            "cmp w9, #0",
+            "cinc w11, w11, eq",
+            "cmp w11, #3",
+            "b.eq 31f",
+            "add x12, x0, #{front}",
+            "ldr q2, [x12, x11, lsl #4]",
+            "tbl v1.16b, {{v1.16b}}, v2.16b",
+            "fmov w11, s1",
+            "b 5b",
+            "31:",
+            "fmov w11, s1",
+            "subs w11, w11, #1",
+            "b.ne 4b",
+            "mov x12, #2",
+            "b 90f",
+            // Copies that need care: hand the sequence back undone.
+            "40:",
+            "sub x7, x7, x9",
+            "sub x8, x8, x9",
+            "str w9, [x0, #{litlen}]",
+            "str w10, [x0, #{matchlen}]",
+            "str w11, [x0, #{offset}]",
+            "mov x12, #1",
+            "b 90f",
+            // Offset 1 to 15, or beyond the window. The first 16 bytes are the
+            // pattern, repeated by a table lookup; from there on it is a match
+            // at the smallest multiple of the offset that is 16 or more.
+            "45:",
+            "cmp w11, #16",
+            "b.hs 40b",
+            "sub x14, x7, x11",
+            "cmp x14, x23",
+            "b.lt 40b",
+            "ldr q0, [x14]",
+            "ldr q2, [x27, x11, lsl #4]",
+            "ldrb w12, [x27, x11]",
+            "tbl v0.16b, {{v0.16b}}, v2.16b",
+            "str q0, [x7]",
+            "sub x14, x30, x12",
+            "mov x13, #16",
+            "sub x13, x13, x10",
+            "46:",
+            "ldr q0, [x14, x13]",
+            "str q0, [x30, x13]",
+            "add x12, x13, #16",
+            "ldr q0, [x14, x12]",
+            "str q0, [x30, x12]",
+            "adds x13, x13, #32",
+            "b.lt 46b",
+            "b 7b",
+            // A long length, or both: base and extra bits from the table.
+            "20:",
+            "ubfx w12, w4, #8, #7",
+            "add x13, x26, #{ml_code}",
+            "ldr w10, [x13, x12, lsl #2]",
+            "sub w2, w2, w10, uxtb",
+            "lsr x12, x1, x2",
+            "lsl x13, x28, x10",
+            "bic x12, x12, x13",
+            "add w10, w12, w10, lsr #8",
+            "21:",
+            "ubfx w12, w3, #8, #7",
+            "ldr w9, [x26, x12, lsl #2]",
+            "sub w2, w2, w9, uxtb",
+            "lsr x12, x1, x2",
+            "lsl x13, x28, x9",
+            "bic x12, x12, x13",
+            "add w9, w12, w9, lsr #8",
+            // The three state updates need up to 26 bits.
+            "cmp w2, #26",
+            "b.lt 22f",
+            // Next states, looked up at once: LL, ML, OF.
+            "sub w2, w2, w3, uxtb",
+            "lsr x12, x1, x2",
+            "lsl x13, x28, x3",
+            "bic x12, x12, x13",
+            "add x13, x16, x3, lsr #16",
+            "ldr w3, [x13, x12, lsl #2]",
+            "sub w2, w2, w4, uxtb",
+            "lsr x12, x1, x2",
+            "lsl x13, x28, x4",
+            "bic x12, x12, x13",
+            "add x13, x17, x4, lsr #16",
+            "ldr w4, [x13, x12, lsl #2]",
+            "lsr w13, w5, #8",
+            "sub w2, w2, w13, uxtb",
+            "lsr x12, x1, x2",
+            "lsl x14, x28, x13",
+            "bic x12, x12, x14",
+            "add x14, x20, x5, lsr #16",
+            "ldr w5, [x14, x12, lsl #2]",
+            // Refill: drop whole consumed bytes.
+            "add x6, x6, x2, lsr #3",
+            "ldr x1, [x6, #-7]!",
+            "orr w2, w2, #56",
+            // Offset, and its place in the history.
+            "subs w11, w11, #3",
+            "b.ls 32f",
+            "24:",
+            "fmov s0, w11",
+            "zip1 v1.4s, v0.4s, v1.4s",
+            "25:",
+            // 16 literal bytes, needed or not: `lit` and `op` allow it.
+            "ldr q0, [x8]",
+            "str q0, [x7]",
+            "add x8, x8, x9",
+            "add x7, x7, x9",
+            // x7 = where the match goes, x30 = the next `op`.
+            "add x30, x7, x10",
+            "cmp x8, x21",
+            "b.hi 40b",
+            "cmp x30, x22",
+            "b.hi 40b",
+            "cmp w9, #16",
+            "b.hi 50f",
+            "26:",
+            "sub w12, w11, #16",
+            "cmp w12, w25",
+            "b.hi 45b",
+            "sub x14, x7, x11",
+            // SIGNED: with the output at a low address a far offset wraps below 0.
+            "cmp x14, x23",
+            "b.lt 40b",
+            "ldr q0, [x14]",
+            "str q0, [x7]",
+            "ldr q0, [x14, #16]",
+            "str q0, [x7, #16]",
+            "ldr q0, [x14, #32]",
+            "str q0, [x7, #32]",
+            "ldr q0, [x14, #48]",
+            "str q0, [x7, #48]",
+            "cmp w10, #64",
+            "b.hi 60f",
+            "27:",
+            "mov x7, x30",
+            "subs w15, w15, #1",
+            "b.eq 8b",
+            "cmp x6, x24",
+            "b.hs 2b",
+            "b 8b",
+            "22:",
+            // Too few, or none: at least 9 were left before the literal
+            // length, so give its bits back, refill and read it again.
+            "ubfx w12, w3, #8, #7",
+            "ldr w12, [x26, x12, lsl #2]",
+            "add w2, w2, w12, uxtb",
+            "add x6, x6, x2, lsr #3",
+            "ldr x1, [x6, #-7]!",
+            "orr w2, w2, #56",
+            "b 21b",
+            // Repeat codes: w11 = history slot 0..2 less two, plus one when
+            // there are no literals. Slot 3 is "slot 0, minus one".
+            "32:",
+            "add w11, w11, #2",
+            "cmp w9, #0",
+            "cinc w11, w11, eq",
+            "cmp w11, #3",
+            "b.eq 33f",
+            "add x12, x0, #{front}",
+            "ldr q2, [x12, x11, lsl #4]",
+            "tbl v1.16b, {{v1.16b}}, v2.16b",
+            "fmov w11, s1",
+            "b 25b",
+            "33:",
+            "fmov w11, s1",
+            "subs w11, w11, #1",
+            "b.ne 24b",
+            "mov x12, #2",
+            "b 90f",
+            // Literals past the first 16; both pointers are past the run.
+            "50:",
+            "mov x13, #16",
+            "sub x13, x13, x9",
+            "51:",
+            "ldr q0, [x8, x13]",
+            "str q0, [x7, x13]",
+            "adds x13, x13, #16",
+            "b.lt 51b",
+            "b 26b",
+            // Match bytes past the first 64, from the ends.
+            "60:",
+            "sub x14, x30, x11",
+            "mov x13, #64",
+            "sub x13, x13, x10",
+            "61:",
+            "ldr q0, [x14, x13]",
+            "str q0, [x30, x13]",
+            "add x12, x13, #16",
+            "ldr q0, [x14, x12]",
+            "str q0, [x30, x12]",
+            "adds x13, x13, #32",
+            "b.lt 61b",
+            "b 27b",
+            "90:",
+            "str x1, [x0, #{word}]",
+            "str w2, [x0, #{avail}]",
+            "str x6, [x0, #{ip}]",
+            "str x7, [x0, #{op}]",
+            "str x8, [x0, #{lit}]",
+            "str w3, [x0, #{ll}]",
+            "str w4, [x0, #{ml}]",
+            "str w5, [x0, #{of}]",
+            "str w15, [x0, #{after}]",
+            "str q1, [x0, #{reps}]",
+            word = const offset_of!(Ctx, word),
+            avail = const offset_of!(Ctx, avail),
+            ip = const offset_of!(Ctx, ip),
+            op = const offset_of!(Ctx, op),
+            lit = const offset_of!(Ctx, lit),
+            op_end = const offset_of!(Ctx, op_end),
+            lit_end = const offset_of!(Ctx, lit_end),
+            base = const offset_of!(Ctx, base),
+            far = const offset_of!(Ctx, far),
+            ip_min = const offset_of!(Ctx, ip_min),
+            ll_tab = const offset_of!(Ctx, ll_tab),
+            ml_tab = const offset_of!(Ctx, ml_tab),
+            of_tab = const offset_of!(Ctx, of_tab),
+            after = const offset_of!(Ctx, after),
+            ll = const offset_of!(Ctx, ll),
+            ml = const offset_of!(Ctx, ml),
+            of = const offset_of!(Ctx, of),
+            reps = const offset_of!(Ctx, reps),
+            front = const offset_of!(Ctx, front),
+            litlen = const offset_of!(Ctx, litlen),
+            matchlen = const offset_of!(Ctx, matchlen),
+            offset = const offset_of!(Ctx, offset),
+            ml_code = const offset_of!(Codes, ml),
+            in("x0") ctx as *mut Ctx,
+            in("x26") core::ptr::addr_of!(CODES),
+            in("x27") core::ptr::addr_of!(REPEAT),
+            out("x12") status,
+            out("x1") _,
+            out("x2") _,
+            out("x3") _,
+            out("x4") _,
+            out("x5") _,
+            out("x6") _,
+            out("x7") _,
+            out("x8") _,
+            out("x9") _,
+            out("x10") _,
+            out("x11") _,
+            out("x13") _,
+            out("x14") _,
+            out("x15") _,
+            out("x16") _,
+            out("x17") _,
+            out("x20") _,
+            out("x21") _,
+            out("x22") _,
+            out("x23") _,
+            out("x24") _,
+            out("x25") _,
+            out("x28") _,
+            out("x30") _,
+            out("v0") _,
+            out("v1") _,
+            out("v2") _,
+            options(nostack),
+        );
+    }
+    #[cfg(test)]
+    tests::note(status as usize);
     match status {
         0 => Exit::Stopped,
         1 => Exit::Pending,
@@ -617,10 +1042,42 @@ mod tests {
         Decompressor, Dictionary, Error, Flush,
     };
     use alloc::vec::Vec;
-    use core::sync::atomic::{AtomicU64, Ordering};
 
-    /// How often `run` left through each [`super::Exit`].
-    pub(super) static EXITS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+    /// Whether this CPU runs [`super::run`]. AArch64 builds of this module
+    /// always do.
+    fn runs() -> bool {
+        #[cfg(target_arch = "x86_64")]
+        let yes = crate::simd::has_bmi2() && crate::simd::has_ssse3();
+        #[cfg(target_arch = "aarch64")]
+        let yes = true;
+        yes
+    }
+
+    std::thread_local! {
+        /// How often `run` left through each [`super::Exit`], on this thread:
+        /// tests run in parallel, and those that call `run` directly would
+        /// otherwise count for the others.
+        static MINE: core::cell::Cell<[u64; 3]> = const { core::cell::Cell::new([0; 3]) };
+    }
+
+    /// The arm is process-wide: whoever sets it holds this.
+    static ARM: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    pub(super) fn note(status: usize) {
+        MINE.with(|m| {
+            let mut a = m.get();
+            a[status] += 1;
+            m.set(a);
+        });
+    }
+
+    fn mine() -> u64 {
+        exits().iter().sum()
+    }
+
+    fn exits() -> [u64; 3] {
+        MINE.with(|m| m.get())
+    }
 
     struct Rng(u64);
     impl Rng {
@@ -690,6 +1147,9 @@ mod tests {
 
     /// Run `f` with the assembly loop and without it.
     fn both<T>(f: impl Fn() -> T) -> (T, T) {
+        let _arm = ARM
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         crate::compressed::set_seqasm_arm(true);
         let fast = f();
         crate::compressed::set_seqasm_arm(false);
@@ -704,9 +1164,10 @@ mod tests {
     /// ONE test: the arm is process-wide.
     #[test]
     fn assembly_matches_the_rust_loop() {
-        if !(crate::simd::has_bmi2() && crate::simd::has_ssse3()) {
+        if !runs() {
             return;
         }
+        let start = exits();
         let mut r = Rng(0x9E37_79B9_7F4A_7C15);
         let opts = DecompressOptions {
             force_ignore_checksum: true,
@@ -819,7 +1280,8 @@ mod tests {
                 assert!(a.is_err() && a == b, "{ll} {of} {ml}: {a:?} {b:?}");
             }
         }
-        let exits = EXITS.each_ref().map(|e| e.load(Ordering::Relaxed));
+        let now = exits();
+        let exits: [u64; 3] = core::array::from_fn(|i| now[i] - start[i]);
         assert!(
             exits[0] > 50 && exits[1] > 50 && exits[2] > 0,
             "exits taken: {exits:?}"
@@ -834,7 +1296,7 @@ mod tests {
     fn every_code_decodes_as_the_format_says() {
         use super::{run, Ctx, Exit};
         use crate::compressed::{LL_BASE, LL_BITS, ML_BASE, ML_BITS};
-        if !(crate::simd::has_bmi2() && crate::simd::has_ssse3()) {
+        if !runs() {
             return;
         }
         let mut out = [0u8; 256];
@@ -931,7 +1393,7 @@ mod tests {
     fn copies_match_the_plain_ones() {
         use super::{run, Ctx, Exit};
         use crate::compressed::{LL_BASE, LL_BITS, ML_BASE, ML_BITS};
-        if !(crate::simd::has_bmi2() && crate::simd::has_ssse3()) {
+        if !runs() {
             return;
         }
         let tab = [crate::fse::FseEntry {
@@ -988,5 +1450,232 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Every public way into the sequence loop reaches [`super::run`] with the
+    /// arm on, and none does with it off. Counted on this thread only, so the
+    /// direct-call tests running beside it cannot make it pass.
+    #[test]
+    fn every_entry_point_reaches_the_assembly_loop() {
+        if !runs() {
+            return;
+        }
+        let mut r = Rng(0x0DDB_A11C_0FFE_E123);
+        let src = mixed(&mut r, 300_000);
+        let z = compress(&src, 3).unwrap();
+        let hist = mixed(&mut r, 20_000);
+        let mut tail = hist[5_000..15_000].to_vec();
+        tail.extend_from_slice(&src);
+        let dict = Dictionary::raw(hist.clone());
+        let zd = compress_using_dict(&tail, &dict, 3).unwrap();
+        let zp = compress_using_prefix(&tail, &hist, 3).unwrap();
+        // A window under 4 MiB and one over it: both states of the prefetch
+        // gate, through the public API.
+        let big = mixed(&mut r, 9 << 20);
+        let zbig = {
+            let mut c = Compressor::new(1).unwrap();
+            let mut z = vec![0u8; crate::compress_bound(big.len()) + 1024];
+            let (mut i, mut o) = (0, 0);
+            loop {
+                let e = (i + (1 << 20)).min(big.len());
+                let flush = if e == big.len() {
+                    Flush::End
+                } else {
+                    Flush::Continue
+                };
+                let st = c.stream(&big[i..e], &mut z[o..], flush).unwrap();
+                i += st.input_consumed;
+                o += st.output_produced;
+                if st.done {
+                    break;
+                }
+            }
+            z.truncate(o);
+            z
+        };
+        let zbig19 = {
+            let mut p = crate::compression_params(1, Some(6 << 20)).unwrap();
+            p.window_log = 23;
+            crate::compress_with_params(&big[..6 << 20], p, false).unwrap()
+        };
+        type Case<'a> = (
+            &'a str,
+            Box<dyn Fn() -> Result<Vec<u8>, Error> + 'a>,
+            &'a [u8],
+        );
+        let cases: Vec<Case<'_>> = vec![
+            ("decompress", Box::new(|| crate::decompress(&z)), &src),
+            (
+                "with_limit",
+                Box::new(|| decompress_with_limit(&z, DecompressOptions::default(), src.len())),
+                &src,
+            ),
+            (
+                "into, after bytes of its own",
+                Box::new(|| {
+                    let mut v = b"not this frame's".to_vec();
+                    crate::decompress_into(&mut v, &z)?;
+                    Ok(v[16..].to_vec())
+                }),
+                &src,
+            ),
+            ("stream", Box::new(|| stream(&z)), &src),
+            (
+                "dict",
+                Box::new(|| decompress_using_dict(&zd, &dict)),
+                &tail,
+            ),
+            (
+                "prefix",
+                Box::new(|| decompress_using_prefix(&zp, &hist)),
+                &tail,
+            ),
+            (
+                "streamed L1, small window",
+                Box::new(|| stream(&zbig)),
+                &big,
+            ),
+            (
+                "L1, window over 4 MiB",
+                Box::new(|| crate::decompress(&zbig19)),
+                &big[..6 << 20],
+            ),
+        ];
+        // One window over 4 MiB, one under.
+        let window = |z: &[u8]| match crate::get_frame_header(z).unwrap() {
+            crate::FrameKind::Zstd(h) => h.window_size,
+            _ => unreachable!(),
+        };
+        let (w1, w19) = (window(&zbig), window(&zbig19));
+        assert!(w19 > 4 << 20 && w1 <= 4 << 20, "windows {w1} {w19}");
+        let _arm = ARM
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (name, f, want) in &cases {
+            for on in [true, false] {
+                crate::compressed::set_seqasm_arm(on);
+                let before = mine();
+                let got = f();
+                let calls = mine() - before;
+                assert!(got.as_deref() == Ok(*want), "{name}, arm {on}");
+                if on {
+                    assert!(calls > 0, "{name}: the assembly loop never ran");
+                } else {
+                    assert_eq!(calls, 0, "{name}: the assembly loop ran with its arm off");
+                }
+            }
+        }
+        crate::compressed::set_seqasm_arm(true);
+    }
+
+    /// The window bound, read from the low half of the register whose top bit
+    /// gates the prefetch: an offset of exactly the window is copied and one
+    /// more is handed back, on both sides of 4 MiB, in both bodies, and for
+    /// windows past `u32::MAX` (clamped).
+    #[test]
+    fn window_bound_on_both_sides_of_the_prefetch_gate() {
+        use super::{run, Ctx, Exit};
+        use crate::compressed::{LL_BASE, LL_BITS, ML_BASE, ML_BITS};
+        if !runs() {
+            return;
+        }
+        let tab = [crate::fse::FseEntry {
+            num_bits: 0,
+            symbol: 0,
+            baseline_x4: 0,
+        }];
+        let code = |base: &[u32], n: usize| base.iter().rposition(|&b| b as usize <= n).unwrap();
+        let word = |code: usize, max: usize| {
+            let e = crate::fse::Kind::of(max).entry(code as u8, 0, 0);
+            u32::from(e.num_bits) | u32::from(e.symbol) << 8 | u32::from(e.baseline_x4) << 16
+        };
+        let lits: Vec<u8> = (0..96u8).map(|i| i ^ 0x5A).collect();
+        const M: usize = 1 << 20;
+        let windows = [
+            16usize,
+            17,
+            31,
+            32,
+            33,
+            1000,
+            4 * M - 1,
+            4 * M,
+            4 * M + 15,
+            4 * M + 16,
+            4 * M + 17,
+            8 * M,
+            u32::MAX as usize,
+            1 << 33,
+        ];
+        let (mut copied, mut refused) = (0, 0);
+        for window in windows {
+            // History a little longer than the window, so the window alone
+            // can refuse an offset (capped for the clamped ones).
+            let hist = window.min(9 * M) + 64;
+            let mut got: Vec<u8> = (0..hist as u32)
+                .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+                .collect();
+            got.resize(hist + 1024, 0xEE);
+            for (litlen, matchlen) in [(1usize, 4usize), (0, 3), (15, 32), (20, 40), (3, 100)] {
+                let mut offsets = vec![1usize, 7, 15, 16, 17, 40, 1000];
+                if window < 9 * M {
+                    offsets.extend([window - 1, window, window + 1, window + 16, window + 17]);
+                }
+                for offset in offsets {
+                    if offset == 0 {
+                        continue;
+                    }
+                    let start = hist;
+                    let end = start + litlen + matchlen;
+                    let (l, m) = (code(&LL_BASE, litlen), code(&ML_BASE, matchlen));
+                    let (lb, mb) = (u32::from(LL_BITS[l]), u32::from(ML_BITS[m]));
+                    let bits = (matchlen as u64 - u64::from(ML_BASE[m])) << lb
+                        | (litlen as u64 - u64::from(LL_BASE[l]));
+                    let mut stream = [0u8; 40];
+                    stream[32..].copy_from_slice(&(bits << (56 - lb - mb)).to_le_bytes());
+                    let lit_end = lits.as_ptr() as usize + 80;
+                    let mut c = Ctx::new([tab.as_ptr(); 3], &stream, 0, lit_end, window);
+                    assert!(c.enter(8 * 32 + 56));
+                    // SAFETY: inside `got`.
+                    c.op = unsafe { got.as_mut_ptr().add(start) };
+                    c.base = got.as_ptr() as usize;
+                    c.op_end = c.base + end;
+                    (c.lit, c.after) = (lits.as_ptr(), 1);
+                    c.set_reps([offset as u32; 3]);
+                    (c.ll, c.ml, c.of) = (word(l, 35), word(m, 52), word(0, 31));
+                    // SAFETY: as in `copies_match_the_plain_ones`; the window
+                    // or less behind `op` is all `got`.
+                    let exit = unsafe { run(&mut c) };
+                    let what = (window, litlen, matchlen, offset);
+                    if offset > window {
+                        refused += 1;
+                        assert_eq!(exit, Exit::Pending, "{what:?}");
+                        assert_eq!(
+                            (c.litlen, c.matchlen, c.offset),
+                            (litlen as u32, matchlen as u32, offset as u32),
+                            "{what:?}"
+                        );
+                        assert_eq!((c.op as usize, c.lit), (c.base + start, lits.as_ptr()));
+                    } else {
+                        copied += 1;
+                        let mut want = lits[..litlen].to_vec();
+                        for i in start + litlen..end {
+                            let from = i - offset;
+                            want.push(if from >= start {
+                                want[from - start]
+                            } else {
+                                got[from]
+                            });
+                        }
+                        assert_eq!(exit, Exit::Stopped, "{what:?}");
+                        assert_eq!(c.op as usize, c.op_end, "{what:?}");
+                        assert!(got[start..end] == want[..], "{what:?}");
+                    }
+                    assert!(got[end + 64..].iter().all(|&b| b == 0xEE), "{what:?}");
+                    got[start..].fill(0xEE);
+                }
+            }
+        }
+        assert!(copied > 300 && refused > 100, "{copied} {refused}");
     }
 }
