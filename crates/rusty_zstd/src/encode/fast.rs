@@ -1779,6 +1779,44 @@ fn pair_key<const SHAPE: u8>(k: &PairScan, p: usize) -> (usize, u32) {
     }
 }
 
+/// Whether the repcode-1 probe can hit at `p`: `try_rep1` with `rep1 == 1`
+/// compares the 4 bytes at `p + 1` with those at `p`, which is five equal
+/// bytes from `p`, one xor of the word there. Caller: `p <= ilimit`, so
+/// `p + 8 <= block_end`.
+///
+/// A scan with `maintain_rep1` off never changes `rep1`, and every frame's
+/// first block runs with it off (`rep_yield` starts at 1.0) and `rep1` at 1.
+/// There `try_rep1` ran at every probed position and could hit only in a run
+/// of one byte. Testing for the run first takes 1.7% (100 B) to 4.2% (4 KiB)
+/// off the instructions of a level-1 message (x86-64), output unchanged.
+///
+/// Only `fast_pipe_scan` tests it, the scan small messages take. Large inputs
+/// run mostly `fast_pair_scan`, past the first block and with `rep1` moved or
+/// maintained: there the test per position saved nothing and cost up to 1.5%
+/// (mozilla at level 1).
+#[inline(always)]
+fn run5(src: &[u8], p: usize) -> bool {
+    let w = crate::simd::load_u64_le(src, p);
+    (w ^ (w >> 8)) as u32 == 0
+}
+
+/// `try_rep1`, skipped where `run1` (`rep1` frozen at 1) and `run5` says it
+/// cannot hit: the same answer at every position.
+#[inline(always)]
+fn probe_rep1(
+    run1: bool,
+    src: &[u8],
+    ip: usize,
+    rep1: usize,
+    k: &PairScan,
+    ilimit: usize,
+) -> Option<usize> {
+    if run1 && !run5(src, ip) {
+        return None;
+    }
+    try_rep1(src, ip, rep1, k.lowest, k.block_end, ilimit)
+}
+
 /// A packed slot word against a tag word: the candidate (`pos + 1`) or 0.
 /// `e ^ tw` is the position exactly when the top bytes agree; any other top
 /// byte leaves it above 24 bits. An empty slot (`e == 0`) gives `tw`, which is
@@ -2148,6 +2186,8 @@ pub(crate) fn fast_pipe_scan<const BMI2: bool, const SHAPE: u8>(
     let mut rep1 = t.rep1;
     let mut cand = t.cand;
     debug_assert!(ip <= ilimit);
+    // `rep1` frozen at 1: `probe_rep1` skips what cannot hit.
+    let run1 = !k.maintain_rep1 && rep1 == 1;
     let (mut h0, mut g0) = pair_key::<SHAPE>(k, ip);
     let mut m0 = pair_load::<SHAPE>(hash, tags, h0, g0);
     loop {
@@ -2178,7 +2218,7 @@ pub(crate) fn fast_pipe_scan<const BMI2: bool, const SHAPE: u8>(
             if COUNT {
                 t.rep_probes += 1;
             }
-            if let Some(ml) = try_rep1(src, ip, rep1, k.lowest, k.block_end, ilimit) {
+            if let Some(ml) = probe_rep1(run1, src, ip, rep1, k, ilimit) {
                 t.rep_hits += 1;
                 t.rep_bytes += ml as u64;
                 if COUNT {
@@ -2663,5 +2703,44 @@ pub(crate) fn fast_probe(
         Some((m, ml))
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `run5` answers exactly what `try_rep1` answers with `rep1 == 1`, at
+    /// every position a scan can probe: runs of 1 to 12 equal bytes, each
+    /// followed by a different byte, and a small random alphabet that makes
+    /// short runs common.
+    #[test]
+    fn run5_is_the_rep1_probe() {
+        let mut src = Vec::new();
+        for len in 1..=12usize {
+            for byte in [0u8, 0x41, 0xFF] {
+                src.extend(core::iter::repeat_n(byte, len));
+                src.push(byte ^ 1);
+            }
+        }
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        for _ in 0..4096 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            src.push((seed % 3) as u8);
+        }
+        let ilimit = src.len() - 8;
+        let (mut hits, mut misses) = (0, 0);
+        for p in 0..=ilimit {
+            let want = try_rep1(&src, p, 1, 0, src.len(), ilimit).is_some();
+            assert_eq!(run5(&src, p), want, "position {p}");
+            if want {
+                hits += 1;
+            } else {
+                misses += 1;
+            }
+        }
+        assert!(hits > 100 && misses > 1000, "{hits} hits, {misses} misses");
     }
 }
