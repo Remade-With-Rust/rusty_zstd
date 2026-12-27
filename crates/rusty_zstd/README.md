@@ -218,8 +218,11 @@ same frames (six silesia files capped at 8 MiB), our speed relative to C's:
 | L9 | **1.41×** | **1.32×** | **1.36×** | **1.16×** | **1.27×** | **1.32×** |
 | L19 | **1.46×** | **1.31×** | **1.42×** | **1.22×** | **1.33×** | **1.33×** |
 
-Other targets gain less: the sequence and Huffman loops are assembly only on
-x86-64, and Rust everywhere else. The method is in the
+Since 0.5.10 the sequence loop is assembly on AArch64 too (Linux, macOS,
+Android). [@rickeyski](https://github.com/rickeyski) measured large inputs at
+0.70 to 0.96 of C zstd 1.6.0's time on a Raspberry Pi 5 and on Graviton 4 and 5
+([#68](https://github.com/Remade-With-Rust/rusty_zstd/pull/68)). Other targets
+use Rust loops and gain less. The method for the table is in the
 [repository README](https://github.com/Remade-With-Rust/rusty_zstd#decode-in-the-codec);
 the tables further down are from 0.4.0.
 
