@@ -1678,4 +1678,328 @@ mod tests {
         }
         assert!(copied > 300 && refused > 100, "{copied} {refused}");
     }
+
+    /// Long random streams through tables whose entries all differ, against
+    /// a model that reads the payload one bit at a time: every refill at every
+    /// alignment, the long path's second refill, both ways `Stopped` is
+    /// reached (no sequences left, or the stream used up -- with the stream
+    /// at the payload's start and further in), `Pending` and `Corrupt`, with
+    /// windows on both sides of the prefetch gate.
+    #[test]
+    fn random_streams_match_a_bit_by_bit_model() {
+        use super::{run, Ctx, Exit, PASS_BYTES};
+        use crate::compressed::{resolve_offset, LL_BASE, LL_BITS, ML_BASE, ML_BITS};
+        use crate::fse::{FseEntry, Kind};
+        if !runs() {
+            return;
+        }
+        fn pack(e: FseEntry) -> u32 {
+            u32::from(e.num_bits) | u32::from(e.symbol) << 8 | u32::from(e.baseline_x4) << 16
+        }
+        /// `(entries, [(code, state bits, baseline)])`, 64 of each.
+        fn table(r: &mut Rng, max: usize, codes: &[u8]) -> (Vec<FseEntry>, Vec<(u8, u8, u16)>) {
+            let mut e = Vec::new();
+            let mut f = Vec::new();
+            for _ in 0..64 {
+                let nb = 4 + r.below(3) as u8;
+                let base = r.below(64 - (1 << nb) + 1) as u16;
+                let code = codes[r.below(codes.len())];
+                e.push(Kind::of(max).entry(code, nb, base));
+                f.push((code, nb, base));
+            }
+            (e, f)
+        }
+        fn bits(p: &[u8], at: usize, n: u32) -> u32 {
+            let mut v = 0u32;
+            for i in 0..n as usize {
+                let b = at + i;
+                v |= u32::from(p[b / 8] >> (b % 8) & 1) << i;
+            }
+            v
+        }
+        let ll_codes: Vec<u8> = (0..16).chain(0..16).chain(16..=28).collect();
+        let ml_codes: Vec<u8> = (0..30).chain(30..=45).collect();
+        let of_codes: Vec<u8> = [0, 0, 1, 1, 2, 2].into_iter().chain(3..=16).collect();
+        const H: usize = 256 << 10;
+        const OUT: usize = 640 << 10;
+        let mut r = Rng(0xA5A5_5A5A_1234_8765);
+        let mut real: Vec<u8> = (0..H).map(|_| r.next() as u8).collect();
+        real.resize(H + OUT, 0xEE);
+        let mut model = real.clone();
+        let lits: Vec<u8> = (0..(512 << 10) + 16).map(|_| r.next() as u8).collect();
+        let lit_len = lits.len() - 16;
+        let mut seen = [0u32; 3];
+        let (mut by_after, mut by_ip, mut long2, mut seqs) = (0, 0, 0, 0u64);
+        for seed in 0..48u64 {
+            let mut r = Rng(0x9E37_79B9_7F4A_7C15 ^ seed.wrapping_mul(0x2545_F491_4F6C_DD1D));
+            let (lle, llf) = table(&mut r, 35, &ll_codes);
+            let (mle, mlf) = table(&mut r, 52, &ml_codes);
+            let (ofe, off) = table(&mut r, 31, &of_codes);
+            for stream_at in [0usize, 40] {
+                let len = 300 + r.below(200);
+                let payload: Vec<u8> = (0..stream_at + len).map(|_| r.next() as u8).collect();
+                for window in [64usize << 10, 2 << 20, 8 << 20] {
+                    for k in 1..=8isize {
+                        let unread0 = 8 * len as isize - k;
+                        let after0 = if r.below(3) == 0 {
+                            1 + r.below(40) as u32
+                        } else {
+                            1 << 20
+                        };
+                        let (s_ll, s_ml, s_of) = (r.below(64), r.below(64), r.below(64));
+                        let reps0 = [1 + r.below(8) as u32, 4, 8 + r.below(1000) as u32];
+                        let lit0 = r.below(1000);
+                        // The model.
+                        let s0 = 8 * stream_at as isize;
+                        let ip_min = (stream_at as isize - 7).max(PASS_BYTES as isize);
+                        let mut u = unread0;
+                        let read = |u: &mut isize, n: u8| {
+                            *u -= isize::from(n);
+                            assert!(s0 + *u >= 0);
+                            bits(&payload, (s0 + *u) as usize, u32::from(n))
+                        };
+                        let (mut sl, mut sm, mut so) = (s_ll, s_ml, s_of);
+                        let mut reps = reps0;
+                        let (mut op, mut lit, mut after) = (H, lit0, after0);
+                        let mut pending = (0, 0, 0);
+                        let op_end = H + OUT - 128;
+                        let exit = loop {
+                            let (lc, lnb, lbase) = llf[sl];
+                            let (mc, mnb, mbase) = mlf[sm];
+                            let (oc, onb, obase) = off[so];
+                            let value = (1u32 << oc) + read(&mut u, oc);
+                            let mx = read(&mut u, ML_BITS[mc as usize]);
+                            let lx = read(&mut u, LL_BITS[lc as usize]);
+                            // Extra bits enough to need the long path's second
+                            // refill at some alignment.
+                            if LL_BITS[lc as usize] + ML_BITS[mc as usize] + oc > 30 {
+                                long2 += 1;
+                            }
+                            let litlen = LL_BASE[lc as usize] + lx;
+                            let matchlen = ML_BASE[mc as usize] + mx;
+                            sl = lbase as usize + read(&mut u, lnb) as usize;
+                            sm = mbase as usize + read(&mut u, mnb) as usize;
+                            so = obase as usize + read(&mut u, onb) as usize;
+                            let Ok(offset) = resolve_offset(value, litlen, &mut reps) else {
+                                break Exit::Corrupt;
+                            };
+                            let (n, m, o) = (litlen as usize, matchlen as usize, offset as usize);
+                            if lit + n > lit_len || op + n + m > op_end || o > window || op + n < o
+                            {
+                                pending = (litlen, matchlen, offset);
+                                break Exit::Pending;
+                            }
+                            model[op..op + n].copy_from_slice(&lits[lit..lit + n]);
+                            for i in op + n..op + n + m {
+                                model[i] = model[i - o];
+                            }
+                            (op, lit) = (op + n + m, lit + n);
+                            seqs += 1;
+                            after -= 1;
+                            if after == 0 {
+                                by_after += 1;
+                                break Exit::Stopped;
+                            }
+                            let ip = stream_at as isize + u.div_euclid(8) - 7;
+                            if ip < ip_min {
+                                by_ip += 1;
+                                break Exit::Stopped;
+                            }
+                        };
+                        // The loop.
+                        let mut c = Ctx::new(
+                            [lle.as_ptr(), mle.as_ptr(), ofe.as_ptr()],
+                            &payload,
+                            stream_at,
+                            lits.as_ptr() as usize + lit_len,
+                            window,
+                        );
+                        assert!(c.enter(unread0));
+                        // SAFETY: inside `real`.
+                        c.op = unsafe { real.as_mut_ptr().add(H) };
+                        c.base = real.as_ptr() as usize;
+                        c.op_end = c.base + op_end;
+                        // SAFETY: inside `lits`.
+                        c.lit = unsafe { lits.as_ptr().add(lit0) };
+                        c.after = after0;
+                        (c.ll, c.ml, c.of) = (pack(lle[s_ll]), pack(mle[s_ml]), pack(ofe[s_of]));
+                        c.set_reps(reps0);
+                        // SAFETY: a full reader inside `payload`; states inside
+                        // 64-entry tables (baseline + 2^bits <= 64), logs 6 + 6
+                        // + 6 and offset codes 16 at most; `op_end + 64` inside
+                        // `real`, `H` initialised bytes below `op`; 16 readable
+                        // past the literals' end; reps non-zero.
+                        let got = unsafe { run(&mut c) };
+                        let what = (seed, stream_at, window, k);
+                        assert_eq!(got, exit, "{what:?}");
+                        seen[got as usize] += 1;
+                        assert_eq!(c.unread_total(), u, "{what:?}");
+                        assert_eq!(c.after, after, "{what:?}");
+                        assert_eq!(c.op as usize - c.base, op, "{what:?}");
+                        assert_eq!(c.lit as usize - lits.as_ptr() as usize, lit, "{what:?}");
+                        assert_eq!(
+                            (c.ll, c.ml, c.of),
+                            (pack(lle[sl]), pack(mle[sm]), pack(ofe[so])),
+                            "{what:?}"
+                        );
+                        if exit != Exit::Corrupt {
+                            assert_eq!(c.reps(), reps, "{what:?}");
+                        }
+                        if exit == Exit::Pending {
+                            assert_eq!((c.litlen, c.matchlen, c.offset), pending, "{what:?}");
+                        }
+                        assert!(real[H..op] == model[H..op], "{what:?}");
+                        assert!(real[op_end + 64..].iter().all(|&b| b == 0xEE), "{what:?}");
+                        let touched = (op + 2048).min(H + OUT);
+                        real[H..touched].fill(0xEE);
+                        model[H..touched].fill(0xEE);
+                    }
+                }
+            }
+        }
+        assert!(
+            seen[0] > 100
+                && seen[1] > 100
+                && seen[2] > 3
+                && by_after > 50
+                && by_ip > 50
+                && long2 > 40,
+            "exits {seen:?}, stopped by count {by_after}, by stream {by_ip}, \
+             second refills {long2}, sequences {seqs}"
+        );
+    }
+
+    /// Every code again, with random extra bits and random state bits, against
+    /// a model that reads the stream one bit at a time: the order the fields
+    /// are read in and where each starts, which the all-zero and all-one
+    /// streams of `every_code_decodes_as_the_format_says` cannot tell apart.
+    /// The state bits add up to as many as the loop is given (26, or 25
+    /// beside offset code 31), so the long path refills whenever it must.
+    #[test]
+    fn random_bits_for_every_code() {
+        use super::{run, Ctx, Exit};
+        use crate::compressed::{resolve_offset, LL_BASE, LL_BITS, ML_BASE, ML_BITS};
+        use crate::fse::{FseEntry, Kind};
+        if !runs() {
+            return;
+        }
+        /// The `n` bits below bit `*at` of `s`, the lowest first, moving `*at`
+        /// down past them: the stream is read from its end.
+        fn take(s: &[u8], at: &mut usize, n: usize) -> u64 {
+            *at -= n;
+            (0..n).fold(0, |v, k| {
+                let b = *at + k;
+                v | u64::from(s[b / 8] >> (b % 8) & 1) << k
+            })
+        }
+        fn entry(code: usize, max: usize, nb: usize, base: usize) -> u32 {
+            let e = Kind::of(max).entry(code as u8, nb as u8, base as u16);
+            u32::from(e.num_bits) | u32::from(e.symbol) << 8 | u32::from(e.baseline_x4) << 16
+        }
+        // Entry i has baseline i, so the state the loop moved to reads back
+        // from the entry it loaded.
+        let tab: Vec<FseEntry> = (0..1024u16)
+            .map(|i| FseEntry {
+                num_bits: 0,
+                symbol: 0,
+                baseline_x4: i << 2,
+            })
+            .collect();
+        let mut r = Rng(77);
+        let mut out = [0u8; 256];
+        let lits = [0u8; 16];
+        for i in 0..200_000 {
+            // Offset codes from 25 up, a third of the time: most of the long
+            // path's refills.
+            let of = if r.below(3) == 0 {
+                25 + r.below(7)
+            } else {
+                r.below(32)
+            };
+            let (ml, ll) = (r.below(53), r.below(36));
+            let budget = if of == 31 { 25 } else { 26 };
+            let mut nb = [r.below(10), r.below(10), r.below(9)];
+            while nb.iter().sum::<usize>() > budget {
+                let k = r.below(3);
+                nb[k] = nb[k].saturating_sub(1);
+            }
+            let base = nb.map(|n| r.below(1024 - (1 << n)));
+            let stream: [u8; 64] = core::array::from_fn(|_| r.next() as u8);
+            let avail = 56 + r.below(8) as isize;
+            let unread = 8 * 56 + avail;
+            let mut c = Ctx::new(
+                [tab.as_ptr(); 3],
+                &stream,
+                0,
+                lits.as_ptr() as usize,
+                1 << 20,
+            );
+            assert!(c.enter(unread));
+            (c.op, c.lit) = (out.as_mut_ptr(), lits.as_ptr());
+            // Nothing fits: handed back before any match copy.
+            c.op_end = out.as_ptr() as usize;
+            c.base = c.op_end;
+            c.after = 9;
+            (c.ll, c.ml, c.of) = (
+                entry(ll, 35, nb[0], base[0]),
+                entry(ml, 52, nb[1], base[1]),
+                entry(of, 31, nb[2], base[2]),
+            );
+            let mut reps = [
+                1 + r.below(1 << 20) as u32,
+                1 + r.below(1000) as u32,
+                1 + r.below(70_000) as u32,
+            ];
+            // A newest offset of 1 to 3 at times, so a repeat code can make 0.
+            if r.below(4) == 0 {
+                reps[0] = 1 + r.below(3) as u32;
+            }
+            c.set_reps(reps);
+            // The model: offset, match and literal extra bits, then the LL,
+            // ML and OF states.
+            let mut at = unread as usize;
+            let value = (1u64 << of) + take(&stream, &mut at, of);
+            let mx = take(&stream, &mut at, usize::from(ML_BITS[ml]));
+            let lx = take(&stream, &mut at, usize::from(LL_BITS[ll]));
+            let mut states = [0u64; 3];
+            for t in 0..3 {
+                states[t] = base[t] as u64 + take(&stream, &mut at, nb[t]);
+            }
+            let litlen = LL_BASE[ll] + lx as u32;
+            let matchlen = ML_BASE[ml] + mx as u32;
+            let want = resolve_offset(value as u32, litlen, &mut reps);
+            // SAFETY: a full reader inside `stream`; states inside `tab`
+            // (baseline + 2^bits <= 1024); state bits within the budget
+            // above; 16 readable bytes at the literals' end; `op_end + 64`
+            // inside `out`; reps non-zero.
+            let exit = unsafe { run(&mut c) };
+            let what = (i, ll, ml, of, nb, avail);
+            match want {
+                Err(_) => {
+                    assert_eq!(exit, Exit::Corrupt, "{what:?}");
+                    continue;
+                }
+                Ok(offset) => {
+                    assert_eq!(exit, Exit::Pending, "{what:?}");
+                    assert_eq!(
+                        (c.litlen, c.matchlen, c.offset, c.reps()),
+                        (litlen, matchlen, offset, reps),
+                        "{what:?}"
+                    );
+                }
+            }
+            assert_eq!(
+                [c.ll, c.ml, c.of].map(|e| u64::from(e >> 18)),
+                states,
+                "{what:?}"
+            );
+            assert_eq!(c.unread_total(), at as isize, "{what:?}");
+            assert!((56..64).contains(&c.avail), "{what:?}");
+            assert_eq!(
+                (c.op as *const u8, c.lit, c.after),
+                (out.as_ptr(), lits.as_ptr(), 9),
+                "{what:?}"
+            );
+        }
+    }
 }
