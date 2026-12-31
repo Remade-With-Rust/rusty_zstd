@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.11](https://github.com/Remade-With-Rust/rusty_zstd/compare/rusty_zstd-v0.5.10...rusty_zstd-v0.5.11) - 2026-12-31
+
+### Other
+
+- changelog for #71, #72 and #74
+- Merge PR #74 by rickeyski: keep the repcode step branch-free on AArch64
+- *(encode)* keep the repcode step branch-free on AArch64
+
 ### Performance
 
 - *(encode)* the repeat-offset step stays free of branches on AArch64
