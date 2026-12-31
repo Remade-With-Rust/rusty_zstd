@@ -36,6 +36,9 @@ const AHEAD: usize = 8;
 /// Matches one dictionary match may be split into.
 const MAX_RUNS: usize = 4;
 const MIN_RUN: usize = 4;
+/// Shorter dictionary matches are left alone: they rarely change for the
+/// better, and ordinary text is full of them.
+const MIN_LEN: u32 = 6;
 
 /// What an offset costs, in bits, given its coded value.
 #[inline]
@@ -123,8 +126,12 @@ pub(crate) fn recode_dict_matches(
         let q = seqs[i];
         let at = pos + q.litlen as usize;
         let in_dict = q.offset as usize > at - b.dict_end;
-        if in_dict && crate::compressed::offset_value_for(q.offset, q.litlen, &h) > 3 {
-            let cands = [h[0], h[1], h[2], recent[0], recent[1]];
+        let cands = [h[0], h[1], h[2], recent[0], recent[1]];
+        if in_dict
+            && q.matchlen >= MIN_LEN
+            && worth_pricing(src, b, pos, at, q.matchlen as usize, &cands)
+            && crate::compressed::offset_value_for(q.offset, q.litlen, &h) > 3
+        {
             if let Some(r) = best_recoding(src, b, &seqs[i..], pos, h, cands, margin) {
                 if !changed {
                     changed = true;
@@ -179,6 +186,29 @@ pub(crate) fn recode_dict_matches(
         p = m + q.matchlen as usize;
     }
     lits.extend_from_slice(&src[p..b.end]);
+}
+
+/// Does one of `cands` match the first or the last four bytes of the dictionary
+/// match at `at`? Pricing every match made level 1 take up to three times the
+/// instructions on ordinary text, nearly always for nothing; this turns those
+/// away and keeps nearly all of what the pass saves.
+#[inline]
+fn worth_pricing(
+    src: &[u8],
+    b: DictBlock,
+    start: usize,
+    at: usize,
+    len: usize,
+    cands: &[u32; 5],
+) -> bool {
+    let reach = (start - b.dict_end).min(b.window);
+    let word = |p: usize| u32::from_le_bytes([src[p], src[p + 1], src[p + 2], src[p + 3]]);
+    let tail = at + len - 4;
+    let (first, last) = (word(at), word(tail));
+    cands.iter().any(|&c| {
+        let back = c as usize;
+        back != 0 && back <= reach && (word(at - back) == first || word(tail - back) == last)
+    })
 }
 
 /// The cheapest way to code `seqs[0]`, a dictionary match whose literals start
