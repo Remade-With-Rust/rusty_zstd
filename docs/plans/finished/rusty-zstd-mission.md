@@ -751,7 +751,7 @@ Descent: `docs/plans/m7-encoder-whys.md`.
 
 A full re-analysis of the 829 `m7_speed` rows / 36 full Silesia L1 sessions found the
 harness, not the codec, was producing the deltas. Repair plan and evidence:
-[`m7-benchmark-repair.md`](m7-benchmark-repair.md).
+[`m7-benchmark-repair.md`](../m7-benchmark-repair.md).
 
 1. **Estimator mismatch.** facebook/zstd `-b` reports its **fastest** round (measured:
    360.6 -> 413.0 MB/s as `-i` rises 1 -> 3, spread collapsing 45 -> 0.5 MB/s). Our
@@ -837,7 +837,7 @@ compress xml **-24%**, nci **-26%**, webster **-20%**, dickens **-20%**, ooffice
 sao -19%, x-ray -16%, mr -16%; decompress webster **-23%**, xml **-22%**, samba **-21%**,
 nci **-20%**, ooffice -17%.
 
-### Phase B / C results (2026-08-14) -- see [`m7-benchmark-repair.md`](m7-benchmark-repair.md)
+### Phase B / C results (2026-08-14) -- see [`m7-benchmark-repair.md`](../m7-benchmark-repair.md)
 
 **Phase C, C1 CLOSED.** The Huffman emit batch (bricks **16 + 29 + 32**) was
 re-adjudicated on the repaired instrument via an interleaved ABAB behind
