@@ -3136,9 +3136,52 @@ pub(crate) fn offset_value_for(offset: u32, litlen: u32, reps: &[u32; 3]) -> u32
 ///
 /// Equal to `offset_value_for` + `resolve_offset`'s history for every offset
 /// of 1 or more (a match cannot have offset 0); `rep_code_step_matches_oracle`
-/// checks it exhaustively over a small history space.
+/// checks it exhaustively over a small history space, in BOTH shapes below.
+///
+/// SEQ-9: TWO SHAPES, because "branch-free" is a property of the machine code
+/// and each backend has its own select-to-branch pass.
+///   * Every target but AArch64 takes [`rep_code_step_sel`] (arm64ec too: its
+///     `target_arch` is `arm64ec`). On x86-64 its eight selects are `cmov`s
+///     except the `offset == c3` test, which x86's cmov converter makes a
+///     branch.
+///   * On AArch64 the SelectOptimize pass turned the same selects into SIX
+///     data-dependent branches per sequence -- the coins above, back in the
+///     loop. [`rep_code_step_bits`] computes the code with bit arithmetic,
+///     which leaves three selects, and LLVM keeps those as `csel` (rustc
+///     1.100: the generic CPU and six `-C target-cpu` models).
+///   * On x86-64 `_bits` gains a branch, so it stays AArch64's.
+///
+/// Neither shape is guaranteed: a select-to-branch pass decides by heuristic,
+/// and `_bits` went back to branches when its bit scan moved into the `if`.
+/// Check the coding pass's loop for `b.cond`/`cbz`/`cbnz`/`tbz`/`tbnz`
+/// (AArch64) or `j*` (x86-64) after touching either shape or moving to a new
+/// compiler; the output is the same whatever LLVM does. (An inline-assembly
+/// `csel` would pin the three selects, but it costs two instructions LLVM
+/// otherwise folds into its neighbours, and measured up to 1% slower on
+/// Graviton 5 and 0.6% on a Cortex-A76. `core::hint::select_unpredictable`
+/// needs Rust 1.88; this crate's floor is 1.85.)
 #[inline(always)]
 pub(crate) fn rep_code_step(
+    offset: u32,
+    litlen: u32,
+    r0: &mut u32,
+    r1: &mut u32,
+    r2: &mut u32,
+) -> u32 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        rep_code_step_bits(offset, litlen, r0, r1, r2)
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        rep_code_step_sel(offset, litlen, r0, r1, r2)
+    }
+}
+
+/// [`rep_code_step`] as selects: the shape every target but AArch64 compiles.
+#[inline(always)]
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
+pub(crate) fn rep_code_step_sel(
     offset: u32,
     litlen: u32,
     r0: &mut u32,
@@ -3162,6 +3205,46 @@ pub(crate) fn rep_code_step(
     let keep2 = hold | (offset == h1);
     *r2 = if keep2 { h2 } else { h1 };
     *r1 = if hold { h1 } else { h0 };
+    *r0 = offset;
+    ov
+}
+
+/// [`rep_code_step`] with the code as bit arithmetic: the AArch64 shape.
+///
+/// The four candidates are one bit each, in table order: `r0`, `r1`, `r2`,
+/// then `r0 - 1` (admitted only when `r0 > 1`). Behind literals codes 1-3 are
+/// bits 0-2; without them, bits 1-3. So the table shift is a bit shift, and
+/// the lowest code wins by bit scan. That leaves three selects -- the new
+/// offset and the two history moves. Keep the bit scan OUTSIDE the first
+/// `if`: with it inside, SelectOptimize made that select a branch again.
+#[inline(always)]
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+pub(crate) fn rep_code_step_bits(
+    offset: u32,
+    litlen: u32,
+    r0: &mut u32,
+    r1: &mut u32,
+    r2: &mut u32,
+) -> u32 {
+    debug_assert!(offset != 0);
+    let (h0, h1, h2) = (*r0, *r1, *r2);
+    let no_lit = u32::from(litlen == 0);
+    let e = u32::from(offset == h0)
+        | u32::from(offset == h1) << 1
+        | u32::from(offset == h2) << 2
+        | u32::from((offset == h0.wrapping_sub(1)) & (h0 > 1)) << 3;
+    let hits = (e >> no_lit) & 7;
+    let code = (hits | 8).trailing_zeros() + 1;
+    let ov = if hits != 0 {
+        code
+    } else {
+        offset.saturating_add(3)
+    };
+    // Bit 0: `offset == r0` behind literals. Bit 1 of `e` is `offset == r1`.
+    let hold = e & (no_lit ^ 1) & 1;
+    let keep2 = hold | (e >> 1) & 1;
+    *r2 = if keep2 != 0 { h2 } else { h1 };
+    *r1 = if hold != 0 { h1 } else { h0 };
     *r0 = offset;
     ov
 }
@@ -4084,9 +4167,10 @@ mod tests {
         }
     }
 
-    /// SEQ-4: the fused, branch-free repcode step against its two-part
-    /// oracle -- `offset_value_for` for the code and the DECODER's
-    /// `resolve_offset` for the history -- over every history drawn from a
+    /// SEQ-4: the fused, branch-free repcode step -- both of its SEQ-9
+    /// shapes, whatever the host -- against its two-part oracle:
+    /// `offset_value_for` for the code and the DECODER's
+    /// `resolve_offset` for the history, over every history drawn from a
     /// small alphabet (so equal entries, `r0 == 1` and `offset == r0 - 1` all
     /// occur), with and without literals, plus the top of the offset range.
     #[test]
@@ -4111,14 +4195,22 @@ mod tests {
                             } else {
                                 want[0] = offset;
                             }
-                            let (mut r0, mut r1, mut r2) = (h0, h1, h2);
-                            let ov = rep_code_step(offset, litlen, &mut r0, &mut r1, &mut r2);
-                            assert_eq!(
-                                (ov, [r0, r1, r2]),
-                                (want_ov, want),
-                                "offset {offset} litlen {litlen} history {h0},{h1},{h2}"
-                            );
-                            codes[ov.min(4) as usize] += 1;
+                            type Step = fn(u32, u32, &mut u32, &mut u32, &mut u32) -> u32;
+                            let shapes: [(&str, Step); 3] = [
+                                ("dispatch", rep_code_step),
+                                ("sel", rep_code_step_sel),
+                                ("bits", rep_code_step_bits),
+                            ];
+                            for (shape, step) in shapes {
+                                let (mut r0, mut r1, mut r2) = (h0, h1, h2);
+                                let ov = step(offset, litlen, &mut r0, &mut r1, &mut r2);
+                                assert_eq!(
+                                    (ov, [r0, r1, r2]),
+                                    (want_ov, want),
+                                    "{shape}: offset {offset} litlen {litlen} history {h0},{h1},{h2}"
+                                );
+                            }
+                            codes[want_ov.min(4) as usize] += 1;
                             cases += 1;
                         }
                     }
