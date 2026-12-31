@@ -30,17 +30,22 @@ const SEQ_BITS: i32 = 10;
 /// entropy tables, which fit the matches the finder chose.
 const SHORT_MARGIN: i32 = 24;
 const SHORT_INPUT: usize = 2048;
-/// Sequences after the match that are priced both ways. The two histories
-/// nearly always agree again sooner.
-const AHEAD: usize = 8;
+/// Sequences after the match that are priced both ways. More made no difference
+/// to sizes.
+const AHEAD: usize = 2;
 /// More than what follows is likely to add, in bits.
-const MOST_AHEAD: i32 = 40;
+const MOST_AHEAD: i32 = 20;
 /// Matches one dictionary match may be split into.
-const MAX_RUNS: usize = 4;
+const MAX_RUNS: usize = 2;
 const MIN_RUN: usize = 4;
 /// Shorter dictionary matches are left alone: they rarely change for the
 /// better, and ordinary text is full of them.
 const MIN_LEN: u32 = 6;
+/// Dictionary matches looked at in a block before the pass gives up on it, and
+/// how many more each change is good for. Ordinary text has hundreds in a small
+/// block and almost never one worth changing.
+const BUDGET: i32 = 32;
+const BUDGET_PER_CHANGE: i32 = 16;
 
 /// What an offset costs, in bits, given its coded value.
 #[inline]
@@ -119,64 +124,80 @@ pub(crate) fn recode_dict_matches(
     // Empty until something changes; from then on it holds the new sequences.
     let mut out: Vec<Seq> = Vec::new();
     let mut changed = false;
+    // The history in front of `seqs[known]`, brought up to date when needed.
     let mut h = reps;
+    let mut known = 0;
     // The last three offsets matched inside the input, 0 for none. A dictionary
     // match may have pushed them out of `h` already.
     let mut recent = [0u32; 3];
+    // Dictionary matches the pass may still look at.
+    let mut budget = BUDGET;
     let mut pos = b.start;
-    for i in 0..seqs.len() {
+    let mut i = 0;
+    while i < seqs.len() {
         let q = seqs[i];
         let at = pos + q.litlen as usize;
-        let in_dict = q.offset as usize > at - b.dict_end;
-        let cands = if in_dict && q.matchlen >= MIN_LEN && recent[0] != 0 {
-            worth_pricing(src, b, pos, at, q.matchlen as usize, recent)
-        } else {
-            [0; 3]
-        };
-        if cands != [0; 3] && crate::compressed::offset_value_for(q.offset, q.litlen, &h) > 3 {
-            if let Some(r) = best_recoding(src, &seqs[i..], pos, h, cands, margin) {
-                if !changed {
-                    changed = true;
-                    out.reserve(seqs.len() + 16);
-                    out.extend_from_slice(&seqs[..i]);
+        if q.offset as usize <= at - b.dict_end {
+            note(&mut recent, q.offset);
+        } else if q.matchlen >= MIN_LEN && recent[0] != 0 {
+            budget -= 1;
+            if budget < 0 {
+                break;
+            }
+            let cands = worth_pricing(src, b, pos, at, q.matchlen as usize, recent);
+            if cands != [0; 3] {
+                for x in &seqs[known..i] {
+                    note(&mut h, x.offset);
                 }
-                let c = r.runs[0].offset;
-                let stop =
-                    at + q.matchlen as usize + seqs.get(i + 1).map_or(0, |x| x.litlen as usize);
-                let mut keep = r.n;
-                pos = r.end;
-                if let Some(x) = seqs.get_mut(i + 1) {
-                    if r.end == stop && x.offset == c {
-                        // The last run continues as the next match: make them one.
-                        let last = r.runs[r.n - 1];
-                        x.litlen = last.litlen;
-                        x.matchlen += last.matchlen;
-                        pos -= (last.litlen + last.matchlen) as usize;
-                        keep -= 1;
-                    } else {
-                        x.litlen = (stop - r.end) as u32;
+                known = i;
+                if crate::compressed::offset_value_for(q.offset, q.litlen, &h) > 3 {
+                    if let Some(r) = best_recoding(src, &seqs[i..], pos, h, cands, margin) {
+                        budget += BUDGET_PER_CHANGE;
+                        if !changed {
+                            changed = true;
+                            out.reserve(seqs.len() + 16);
+                            out.extend_from_slice(&seqs[..i]);
+                        }
+                        let c = r.runs[0].offset;
+                        let stop = at
+                            + q.matchlen as usize
+                            + seqs.get(i + 1).map_or(0, |x| x.litlen as usize);
+                        let mut keep = r.n;
+                        pos = r.end;
+                        if let Some(x) = seqs.get_mut(i + 1) {
+                            if r.end == stop && x.offset == c {
+                                // The last run continues as the next match: make them one.
+                                let last = r.runs[r.n - 1];
+                                x.litlen = last.litlen;
+                                x.matchlen += last.matchlen;
+                                pos -= (last.litlen + last.matchlen) as usize;
+                                keep -= 1;
+                            } else {
+                                x.litlen = (stop - r.end) as u32;
+                            }
+                        }
+                        out.extend_from_slice(&r.runs[..keep]);
+                        if keep != 0 {
+                            note(&mut h, c);
+                        }
+                        note(&mut recent, c);
+                        i += 1;
+                        known = i;
+                        continue;
                     }
                 }
-                for run in &r.runs[..keep] {
-                    step(&mut h, run.offset, run.litlen);
-                    out.push(*run);
-                }
-                note(&mut recent, c);
-                continue;
             }
-        }
-        note(&mut h, q.offset);
-        if !in_dict {
-            note(&mut recent, q.offset);
         }
         if changed {
             out.push(q);
         }
         pos = at + q.matchlen as usize;
+        i += 1;
     }
     if !changed {
         return;
     }
+    out.extend_from_slice(&seqs[i..]);
     *seqs = out;
     lits.clear();
     let mut p = b.start;

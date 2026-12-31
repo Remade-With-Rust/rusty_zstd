@@ -11,7 +11,7 @@ based on [Keep a Changelog](https://keepachangelog.com/); this project uses
 - *(encode)* a dictionary no longer makes input of the same shape much bigger at levels 1 to 4
   ([@rickeyski](https://github.com/rickeyski), #73). Dictionary matches are now re-coded with an
   offset the input itself is using where that costs fewer bits. The issue's example at level 1:
-  1,229 bytes before, 888 now, 868 without a dictionary. Output with a dictionary or prefix changes at
+  1,229 bytes before, 886 now, 868 without a dictionary. Output with a dictionary or prefix changes at
   every level below the binary-tree finders: up to level 12, or 9 to 10 for small inputs. At
   level 5 that example is still 14% bigger with the dictionary than without
 - *(encode)* streaming at levels 1 and 2 uses its dictionary. The positions were stored where
