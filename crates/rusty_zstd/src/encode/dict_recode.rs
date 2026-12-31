@@ -134,7 +134,7 @@ pub(crate) fn recode_dict_matches(
             [0; 3]
         };
         if cands != [0; 3] && crate::compressed::offset_value_for(q.offset, q.litlen, &h) > 3 {
-            if let Some(r) = best_recoding(src, b, &seqs[i..], pos, h, cands, margin) {
+            if let Some(r) = best_recoding(src, &seqs[i..], pos, h, cands, margin) {
                 if !changed {
                     changed = true;
                     out.reserve(seqs.len() + 16);
@@ -231,7 +231,6 @@ fn worth_pricing(
 /// at `start`, with one of `cands`; `None` if none saves more than `margin`.
 fn best_recoding(
     src: &[u8],
-    b: DictBlock,
     seqs: &[Seq],
     start: usize,
     h: [u32; 3],
