@@ -889,6 +889,7 @@ fn encode_block_run(
         let last = b.last_run && end == b.data_end;
         let before_block = out.len();
         tables.far_reps_ok = end - payload_off <= window;
+        tables.dict_end = payload_off;
         tables.frame_ends = last;
         encode_block(
             out,
@@ -2771,13 +2772,25 @@ pub(crate) fn prime_tables(
     if !is_fast {
         tables.set_null_tag(chain_null_tag(src, mls));
     }
+    // The finder keys on the wide hash in PACKED frames only (`wide_block` in
+    // `find_fast`); a stream, or a frame of 16 MiB and up, looks its
+    // slots up by the 4-byte hash. Priming those with the wide one stored
+    // every dictionary position where no lookup finds it.
+    let fhp = if packed && !tables.fast_hash_legacy {
+        fast_hash_spec(mls, hash_log)
+    } else {
+        FastHash {
+            wide: false,
+            mask: 0,
+            shift: 32u32.saturating_sub(hash_log),
+        }
+    };
     let mut p = from;
     while p <= ilimit && p + 8 <= src.len() {
         if is_fast {
             // ffanat hash-width: MUST mirror `fast_hash_tag` exactly, or every
             // primed slot mismatches the finder's keys -- the -59.3% priming
             // poison this function has already been bitten by once.
-            let fhp = fast_hash_spec(mls, hash_log);
             let (h, tag) = fast_hash_tag::<true>(src, p, fhp.wide, fhp.mask, fhp.shift);
             tables.store_fast(h, p, tag, packed);
         } else {
@@ -2877,6 +2890,9 @@ pub(crate) fn prime_tables(
 /// Block encoding: sequences and literals into a compressed block. Lives in `encode/block.rs`.
 mod block;
 pub use block::*;
+
+/// Re-coding dictionary matches with the input's own offsets (issue #73).
+mod dict_recode;
 
 #[allow(clippy::too_many_arguments)]
 #[cfg_attr(

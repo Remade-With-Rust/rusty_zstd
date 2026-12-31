@@ -136,7 +136,7 @@ pub(crate) fn encode_block_inner(
         && ldm.is_none()
         && step_probe_on()
         && (tables.step_pick == 0 || tables.step_reprobe == 0);
-    let (seqs, literals) = if skip_search {
+    let (mut seqs, mut literals) = if skip_search {
         (Vec::new(), block.to_vec())
     } else if probing {
         // GATE 18 @ L1 DISPATCH. Measure what step 2 would forfeit, from an
@@ -194,6 +194,18 @@ pub(crate) fn encode_block_inner(
             hint,
         )
     };
+    if tables.dict_end != 0
+        && !seqs.is_empty()
+        && dict_recode::recodes_dict_matches(params.strategy)
+    {
+        let b = dict_recode::DictBlock {
+            start: block_start,
+            end: block_end,
+            dict_end: tables.dict_end,
+            window,
+        };
+        dict_recode::recode_dict_matches(src, b, *reps, &mut seqs, &mut literals);
+    }
     // P1/gg-matchfind candidate signal, computed once for every tap below.
     let (off_coll, off_bkt) = if cfg!(feature = "profile") {
         offset_stats(&seqs)

@@ -50,6 +50,9 @@ pub(crate) struct MatchTables {
     pub(crate) rows: crate::rowfind::RowTable,
     /// Workspace index: matches must start at or after this (MT overlap prime).
     pub(crate) frame_start: usize,
+    /// Where the dictionary or prefix ends and the input begins; 0 without one.
+    /// Read by `dict_recode`.
+    pub(crate) dict_end: usize,
     /// True while the current block ends within the first Window_Size bytes
     /// of frame output, where a dictionary's seeded reps may exceed the
     /// window. Past it they may not (issue #23); set per block.
@@ -342,6 +345,7 @@ impl Clone for MatchTables {
             chain: Vec::new(),
             rows: crate::rowfind::RowTable::default(),
             frame_start: self.frame_start,
+            dict_end: self.dict_end,
             far_reps_ok: self.far_reps_ok,
             frame_ends: self.frame_ends,
             last_nseq: self.last_nseq,
@@ -780,6 +784,7 @@ impl MatchTables {
                 r
             },
             frame_start: 0,
+            dict_end: 0,
             far_reps_ok: true,
             frame_ends: false,
             last_nseq: 0,
