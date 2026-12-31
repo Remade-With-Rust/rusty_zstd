@@ -167,6 +167,7 @@ pub(crate) fn encode_block_inner(
             hint,
         );
         let _m = crate::prof::scope(crate::prof::Stage::EncodeMatchFind);
+        let _ft = crate::finder_timer();
         let r = find_sequences(
             src,
             block_start,
@@ -182,6 +183,7 @@ pub(crate) fn encode_block_inner(
         r
     } else {
         let _m = crate::prof::scope(crate::prof::Stage::EncodeMatchFind);
+        let _ft = crate::finder_timer();
         find_sequences(
             src,
             block_start,

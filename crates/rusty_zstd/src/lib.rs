@@ -481,6 +481,35 @@ pub use encode::{
     set_dfast_litpush_arm, set_lit_push_tiers_arm, take_lit_hist, take_lit_push, take_lit_tiers,
     take_opt_signals,
 };
+/// EXPERIMENT (exp/l3-lean): wall time spent in the match finder, bench-arms
+/// builds only. `take_finder_ns` returns and clears it.
+#[cfg(all(feature = "std", feature = "bench-arms"))]
+static FINDER_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+#[cfg(all(feature = "std", feature = "bench-arms"))]
+pub(crate) struct FinderTimer(std::time::Instant);
+#[cfg(all(feature = "std", feature = "bench-arms"))]
+impl Drop for FinderTimer {
+    fn drop(&mut self) {
+        FINDER_NS.fetch_add(
+            self.0.elapsed().as_nanos() as u64,
+            core::sync::atomic::Ordering::Relaxed,
+        );
+    }
+}
+#[cfg(all(feature = "std", feature = "bench-arms"))]
+#[inline(always)]
+pub(crate) fn finder_timer() -> FinderTimer {
+    FinderTimer(std::time::Instant::now())
+}
+#[cfg(not(all(feature = "std", feature = "bench-arms")))]
+#[inline(always)]
+pub(crate) fn finder_timer() {}
+#[doc(hidden)]
+#[cfg(all(feature = "std", feature = "bench-arms"))]
+pub fn take_finder_ns() -> u64 {
+    FINDER_NS.swap(0, core::sync::atomic::Ordering::Relaxed)
+}
+
 #[doc(hidden)]
 #[cfg(feature = "bench-arms")]
 pub use prof::{
