@@ -6,6 +6,19 @@ based on [Keep a Changelog](https://keepachangelog.com/); this project uses
 
 ## [Unreleased]
 
+### Fixed
+
+- *(encode)* a dictionary no longer makes input of the same shape much bigger at levels 1 to 4
+  ([@rickeyski](https://github.com/rickeyski), #73). Dictionary matches are now re-coded with an
+  offset the input itself is using where that costs fewer bits. The issue's example at level 1:
+  1,229 bytes before, 888 now, 868 without a dictionary. Output with a dictionary or prefix changes at
+  every level below the binary-tree finders: up to level 12, or 9 to 10 for small inputs. At
+  level 5 that example is still 14% bigger with the dictionary than without
+- *(encode)* streaming at levels 1 and 2 uses its dictionary. The positions were stored where
+  the stream's lookups did not find them, so the dictionary was as good as ignored. The same
+  mistake cost long streams at these levels matches each time the window moved: 0.5% to 4.4%
+  smaller on three 20 MiB inputs
+
 ### Performance
 
 - *(encode)* the repeat-offset step stays free of branches on AArch64
