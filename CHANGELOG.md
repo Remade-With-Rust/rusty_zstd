@@ -6,6 +6,23 @@ based on [Keep a Changelog](https://keepachangelog.com/); this project uses
 
 ## [Unreleased]
 
+### Performance
+
+- *(encode)* the repeat-offset step stays free of branches on AArch64
+  ([@rickeyski](https://github.com/rickeyski), #74). Compressed output is unchanged. By
+  @rickeyski's times, 3% to 9% less time at levels 1 and 3 on Graviton 5 and 2% to 5% less on a
+  Raspberry Pi 5 compute module. Other processors keep the code they had
+
+### Tests
+
+- *(decode)* the assembly sequence loops are also checked with random streams against a
+  bit-by-bit model ([@rickeyski](https://github.com/rickeyski), #72)
+
+### Documentation
+
+- fixed broken links between the plan documents
+  ([@Aws-Abdulsattar](https://github.com/Aws-Abdulsattar), #71)
+
 ### Released -- 0.5.10 (2026-12-27): fast decoding on 64-bit ARM, four pull requests by @rickeyski (#67-#70)
 
 - The sequence loop in AArch64 assembly (#68): on a Raspberry Pi 5 and on Graviton 4 and 5,
