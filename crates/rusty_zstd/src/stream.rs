@@ -1480,6 +1480,39 @@ mod tests {
         assert_eq!(z2, frame(&mut Compressor::new(3).unwrap(), &src).unwrap());
     }
 
+    // Levels 1 and 2 stored a stream's dictionary under one hash and looked it
+    // up by another, so the dictionary found nothing.
+    #[test]
+    fn a_stream_uses_its_dictionary_like_a_one_shot_frame() {
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let content: Vec<u8> = (0..40_000)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x as u8
+            })
+            .collect();
+        // Incompressible on its own; 64-byte pieces of the dictionary.
+        let src: Vec<u8> = (0..60)
+            .flat_map(|i| content[(i * 7919) % 39_000..][..64].to_vec())
+            .collect();
+        let dict = crate::dict::Dictionary::raw(content);
+        for level in 1..=7 {
+            let one = crate::compress_using_dict(&src, &dict, level).unwrap();
+            let mut c = Compressor::new(level).unwrap();
+            c.set_dictionary(&dict).unwrap();
+            let z = frame(&mut c, &src).unwrap();
+            assert_eq!(crate::decompress_using_dict(&z, &dict).unwrap(), src);
+            assert!(
+                z.len() < src.len() / 4 && z.len() <= one.len() + one.len() / 8 + 16,
+                "level {level}: {} bytes streamed, {} in one call",
+                z.len(),
+                one.len()
+            );
+        }
+    }
+
     // #30: reset abandons a frame in progress and its untaken output.
     #[test]
     fn reset_abandons_the_frame() {

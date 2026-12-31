@@ -6,6 +6,13 @@ based on [Keep a Changelog](https://keepachangelog.com/); this project uses
 
 ## [Unreleased]
 
+### Fixed
+
+- *(encode)* streaming at levels 1 and 2 uses its dictionary. The positions were stored where
+  the stream's lookups did not find them, so the dictionary was as good as ignored. The same
+  mistake cost long streams at these levels matches each time the window moved: 0.5% to 4.4%
+  smaller now on three 20 MiB inputs. Other levels and one-call frames keep their output
+
 ### Performance
 
 - *(encode)* the repeat-offset step stays free of branches on AArch64
