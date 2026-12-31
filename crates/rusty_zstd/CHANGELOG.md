@@ -7,12 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.11](https://github.com/Remade-With-Rust/rusty_zstd/compare/rusty_zstd-v0.5.10...rusty_zstd-v0.5.11) - 2026-12-31
+
+Streams with a dictionary get much smaller at levels 1 and 2. With pull requests by
+[@rickeyski](https://github.com/rickeyski) (#72, #74) and
+[@Aws-Abdulsattar](https://github.com/Aws-Abdulsattar) (#71, #78). Thank you.
+
 ### Fixed
 
 - *(encode)* streaming at levels 1 and 2 uses its dictionary. The positions were stored where
-  the stream's lookups did not find them, so the dictionary was as good as ignored. The same
-  mistake cost long streams at these levels matches each time the window moved: 0.5% to 4.4%
-  smaller now on three 20 MiB inputs. Other levels and one-call frames keep their output
+  the stream's lookups did not find them, so the dictionary was as good as ignored. Streamed
+  messages with a trained dictionary, 60 from each of six Silesia files: 28% to 32% smaller at
+  1 KiB, 25% to 28% at 4 KiB, 9% to 11% at 64 KiB. One-call frames of 16 MiB and up with a
+  dictionary had the same fault. So had long streams without one, each time the window moved:
+  0.5% to 4.4% smaller now on three 20 MiB inputs. All other output is unchanged
 
 ### Performance
 
@@ -30,6 +38,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - fixed broken links between the plan documents
   ([@Aws-Abdulsattar](https://github.com/Aws-Abdulsattar), #71)
+
+### CI
+
+- internal links in the Markdown files are checked on every pull request
+  ([@Aws-Abdulsattar](https://github.com/Aws-Abdulsattar), #78)
 
 ## [0.5.10](https://github.com/Remade-With-Rust/rusty_zstd/compare/rusty_zstd-v0.5.9...rusty_zstd-v0.5.10) - 2026-12-27
 

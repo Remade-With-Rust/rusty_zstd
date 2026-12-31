@@ -6,29 +6,13 @@ based on [Keep a Changelog](https://keepachangelog.com/); this project uses
 
 ## [Unreleased]
 
-### Fixed
+### Released -- 0.5.11 (2026-12-31): streams use their dictionary at levels 1 and 2, with pull requests by @rickeyski (#72, #74) and @Aws-Abdulsattar (#71, #78)
 
-- *(encode)* streaming at levels 1 and 2 uses its dictionary. The positions were stored where
-  the stream's lookups did not find them, so the dictionary was as good as ignored. The same
-  mistake cost long streams at these levels matches each time the window moved: 0.5% to 4.4%
-  smaller now on three 20 MiB inputs. Other levels and one-call frames keep their output
-
-### Performance
-
-- *(encode)* the repeat-offset step stays free of branches on AArch64
-  ([@rickeyski](https://github.com/rickeyski), #74). Compressed output is unchanged. By
-  @rickeyski's times, 3% to 9% less time at levels 1 and 3 on Graviton 5 and 2% to 5% less on a
-  Raspberry Pi 5 compute module. Other processors keep the code they had
-
-### Tests
-
-- *(decode)* the assembly sequence loops are also checked with random streams against a
-  bit-by-bit model ([@rickeyski](https://github.com/rickeyski), #72)
-
-### Documentation
-
-- fixed broken links between the plan documents
-  ([@Aws-Abdulsattar](https://github.com/Aws-Abdulsattar), #71)
+- Streaming at levels 1 and 2 ignored nearly all of its dictionary. Streamed messages of 1 KiB
+  are now 28% to 32% smaller with a trained one. Long streams at these levels gain 0.5% to 4.4%.
+- The repeat-offset step stays free of branches on AArch64 (#74). Compressed output unchanged.
+- Random-stream tests for the assembly sequence loops (#72), repaired links between the plan
+  documents (#71), and a link check in CI (#78).
 
 ### Released -- 0.5.10 (2026-12-27): fast decoding on 64-bit ARM, four pull requests by @rickeyski (#67-#70)
 
