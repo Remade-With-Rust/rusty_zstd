@@ -33,6 +33,8 @@ const SHORT_INPUT: usize = 2048;
 /// Sequences after the match that are priced both ways. The two histories
 /// nearly always agree again sooner.
 const AHEAD: usize = 8;
+/// More than what follows is likely to add, in bits.
+const MOST_AHEAD: i32 = 40;
 /// Matches one dictionary match may be split into.
 const MAX_RUNS: usize = 4;
 const MIN_RUN: usize = 4;
@@ -118,20 +120,20 @@ pub(crate) fn recode_dict_matches(
     let mut out: Vec<Seq> = Vec::new();
     let mut changed = false;
     let mut h = reps;
-    // The last two offsets matched inside the input. A dictionary match may
-    // have pushed them out of `h` already.
-    let mut recent = [0u32; 2];
+    // The last three offsets matched inside the input, 0 for none. A dictionary
+    // match may have pushed them out of `h` already.
+    let mut recent = [0u32; 3];
     let mut pos = b.start;
     for i in 0..seqs.len() {
         let q = seqs[i];
         let at = pos + q.litlen as usize;
         let in_dict = q.offset as usize > at - b.dict_end;
-        let cands = [h[0], h[1], h[2], recent[0], recent[1]];
-        if in_dict
-            && q.matchlen >= MIN_LEN
-            && worth_pricing(src, b, pos, at, q.matchlen as usize, &cands)
-            && crate::compressed::offset_value_for(q.offset, q.litlen, &h) > 3
-        {
+        let cands = if in_dict && q.matchlen >= MIN_LEN && recent[0] != 0 {
+            worth_pricing(src, b, pos, at, q.matchlen as usize, recent)
+        } else {
+            [0; 3]
+        };
+        if cands != [0; 3] && crate::compressed::offset_value_for(q.offset, q.litlen, &h) > 3 {
             if let Some(r) = best_recoding(src, b, &seqs[i..], pos, h, cands, margin) {
                 if !changed {
                     changed = true;
@@ -159,15 +161,13 @@ pub(crate) fn recode_dict_matches(
                     step(&mut h, run.offset, run.litlen);
                     out.push(*run);
                 }
-                if recent[0] != c {
-                    recent = [c, recent[0]];
-                }
+                note(&mut recent, c);
                 continue;
             }
         }
-        step(&mut h, q.offset, q.litlen);
-        if !in_dict && recent[0] != q.offset {
-            recent = [q.offset, recent[0]];
+        note(&mut h, q.offset);
+        if !in_dict {
+            note(&mut recent, q.offset);
         }
         if changed {
             out.push(q);
@@ -188,26 +188,42 @@ pub(crate) fn recode_dict_matches(
     lits.extend_from_slice(&src[p..b.end]);
 }
 
-/// Does one of `cands` match the first or the last four bytes of the dictionary
-/// match at `at`? Pricing every match made level 1 take up to three times the
-/// instructions on ordinary text, nearly always for nothing; this turns those
-/// away and keeps nearly all of what the pass saves.
-#[inline]
+/// Move `offset` to the front of the last three.
+#[inline(always)]
+fn note(last: &mut [u32; 3], offset: u32) {
+    if offset != last[0] {
+        let third = if offset == last[1] { last[2] } else { last[1] };
+        *last = [offset, last[0], third];
+    }
+}
+
+/// `cands` without those that match neither the first nor the last four bytes
+/// of the dictionary match at `at`; 0 takes their place. Pricing every match
+/// made level 1 take up to three times the instructions on ordinary text,
+/// nearly always for nothing; this turns those away and keeps nearly all of
+/// what the pass saves.
+#[inline(always)]
 fn worth_pricing(
     src: &[u8],
     b: DictBlock,
     start: usize,
     at: usize,
     len: usize,
-    cands: &[u32; 5],
-) -> bool {
+    cands: [u32; 3],
+) -> [u32; 3] {
+    // Inside the input only.
     let reach = (start - b.dict_end).min(b.window);
-    let word = |p: usize| u32::from_le_bytes([src[p], src[p + 1], src[p + 2], src[p + 3]]);
     let tail = at + len - 4;
-    let (first, last) = (word(at), word(tail));
-    cands.iter().any(|&c| {
+    let (first, last) = (load_u32le(src, at), load_u32le(src, tail));
+    cands.map(|c| {
         let back = c as usize;
-        back != 0 && back <= reach && (word(at - back) == first || word(tail - back) == last)
+        let hit = back <= reach
+            && (load_u32le(src, at - back) == first || load_u32le(src, tail - back) == last);
+        if hit {
+            c
+        } else {
+            0
+        }
     })
 }
 
@@ -219,7 +235,7 @@ fn best_recoding(
     seqs: &[Seq],
     start: usize,
     h: [u32; 3],
-    cands: [u32; 5],
+    cands: [u32; 3],
     margin: i32,
 ) -> Option<Recoding> {
     let q = seqs[0];
@@ -228,10 +244,9 @@ fn best_recoding(
     // The span to code again: the match and the literals on both sides of it.
     let stop = q_end + next.map_or(0, |x| x.litlen as usize);
     let mut best: Option<Recoding> = None;
-    for (k, &c) in cands.iter().enumerate() {
+    for c in cands {
         let back = c as usize;
-        // Inside the input only, and never a candidate twice.
-        if c == 0 || back > start - b.dict_end || back > b.window || cands[..k].contains(&c) {
+        if c == 0 {
             continue;
         }
         let meets_next = next.is_some_and(|x| x.offset == c);
@@ -269,6 +284,9 @@ fn best_recoding(
             fewer_lits += run.matchlen as i32;
         }
         r.gain += LIT_BITS * fewer_lits;
+        if r.gain + MOST_AHEAD <= best.map_or(margin, |b| b.gain) {
+            continue;
+        }
         // And what the two histories make of the sequences that follow.
         for (k, x) in seqs[1..].iter().take(AHEAD).enumerate() {
             r.gain += step(&mut with, x.offset, x.litlen);
