@@ -101,16 +101,57 @@ pub(crate) fn find_dfast(
     // after-match fill; the per-position path tested it and kept the
     // array-form state live for nothing. Two bodies, chosen once per block.
     if lean_ok(tables, block_start) {
-        if lean_arm_v() == 2 {
-            return find_dfast_lean4(src, block_start, block_end, window, params, tables, reps);
-        }
-        return find_dfast_lean(src, block_start, block_end, window, params, tables, reps);
+        return find_dfast_lean_sel(src, block_start, block_end, window, params, tables, reps);
     }
     if tables.pack_tags {
         go!(0, true)
     } else {
         go!(0, false)
     }
+}
+
+/// EXPERIMENT: picks the lean loop from `RZSTD_LEAN`. Outlined so the
+/// variants add one call to `find_dfast`, not their selection code.
+#[inline(never)]
+fn find_dfast_lean_sel(
+    src: &[u8],
+    block_start: usize,
+    block_end: usize,
+    window: usize,
+    params: CompressionParameters,
+    tables: &mut MatchTables,
+    reps: [u32; 3],
+) -> (Vec<Seq>, Vec<u8>) {
+    let v = lean_arm_v();
+    if v >= 2 {
+        // Variants 1 and 2 need a frame's only block from zero-filled
+        // tables; under RZSTD_LEAN_ALL they run as lean4.
+        let fresh = !lean_all();
+        if v >= 3 && fresh {
+            if v == 4 && block_end < 0x00FF_FFFF {
+                return find_dfast_lean4_fresh::<true>(
+                    src,
+                    block_start,
+                    block_end,
+                    window,
+                    params,
+                    tables,
+                    reps,
+                );
+            }
+            return find_dfast_lean4_fresh::<false>(
+                src,
+                block_start,
+                block_end,
+                window,
+                params,
+                tables,
+                reps,
+            );
+        }
+        return find_dfast_lean4(src, block_start, block_end, window, params, tables, reps);
+    }
+    find_dfast_lean(src, block_start, block_end, window, params, tables, reps)
 }
 
 /// EXPERIMENT (exp/l3-lean): a frame that is one small block, with no history
@@ -224,7 +265,8 @@ fn lean_h5() -> bool {
 #[cfg(feature = "std")]
 static LEAN_H5: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
 
-/// 0 main loop, 1 lean (default), 2 lean4.
+/// 0 main loop, 1 lean (default), 2 lean4, 3 lean4 without the window
+/// tests, 4 that with tagged slots.
 fn lean_arm_v() -> u8 {
     #[cfg(feature = "std")]
     {
@@ -233,7 +275,7 @@ fn lean_arm_v() -> u8 {
         if c != 0 {
             return c - 1;
         }
-        let v: u8 = crate::env_knob_parse("RZSTD_LEAN").unwrap_or(1).min(2);
+        let v: u8 = crate::env_knob_parse("RZSTD_LEAN").unwrap_or(1).min(4);
         LEAN_ARM.store(v + 1, Ordering::Relaxed);
         v
     }
@@ -590,6 +632,217 @@ fn find_dfast_lean4(
                     dfast_hash_pair(src, la, dtag_shift, smask, dlong_shift).2,
                     la + 1
                 );
+            }
+            ip = end;
+            anchor = ip;
+        } else {
+            ip += 1 + ((ip - anchor) >> 8);
+        }
+    }
+    dfast_finder_epilogue(
+        tables, src, &seqs, &mut lits, anchor, block_end, rep_hits, 0, 0, false, 0, 0, 0, 0, 0, 0,
+    );
+    (seqs, lits)
+}
+
+/// EXPERIMENT: lean4 on a frame's only block, without the window tests
+/// (`RZSTD_LEAN=3`, variant 1 on #75), and with tagged slots as well when
+/// `TAGS` (`RZSTD_LEAN=4`, variant 2).
+///
+/// Without window tests: this runs only on a frame's only block, from
+/// tables the frame zero-filled (`lean_ok` without `RZSTD_LEAN_ALL`). There
+/// every slot above `lowest` was written earlier in this block, so
+/// `ip - m < block_len`, and a block never exceeds the window
+/// (`frame_block_max`). The repeat offset keeps one test: a dictionary with
+/// entropy tables but no content reaches here at position 0 with the
+/// dictionary's offsets, so `1 <= rep1 <= ip + 1 - lowest` is still needed,
+/// now as one unsigned compare.
+///
+/// `TAGS` keeps the main loop's packed form: `pos + 1` in the low 24 bits
+/// and the `min_match`-byte tag on top. The branch on "any hit" then reads
+/// only the slots and the repeat bytes, and loads candidate bytes only
+/// after it. A match needs the first `min_match` bytes equal (8 for a long
+/// one, and `min_match <= 8`), so a tag mismatch never hides one: both
+/// variants give lean4's bytes.
+#[inline(never)]
+#[allow(unsafe_code)]
+fn find_dfast_lean4_fresh<const TAGS: bool>(
+    src: &[u8],
+    block_start: usize,
+    block_end: usize,
+    window: usize,
+    params: CompressionParameters,
+    tables: &mut MatchTables,
+    reps: [u32; 3],
+) -> (Vec<Seq>, Vec<u8>) {
+    let mls = params.min_match.max(3) as usize;
+    let block_len = block_end - block_start;
+    debug_assert!(block_start == tables.frame_start && block_len <= window);
+    debug_assert!(!TAGS || block_end < 0x00FF_FFFF);
+    let (mut seqs, mut lits, g) =
+        match dfast_finder_prologue(src, block_start, block_end, block_len, mls, tables) {
+            Ok(t) => t,
+            Err(out) => return out,
+        };
+    let lp_w = if g.lp { LIT_PUSH_WIDTH } else { 0 };
+    let hlog = tables.hash_log;
+    let dtag_shift = 32u32.saturating_sub(hlog.min(32));
+    let dlong_shift = 64u32.saturating_sub(hlog.min(32));
+    let sk = 8.min(mls);
+    let smask = if sk == 8 {
+        u64::MAX
+    } else {
+        (1u64 << (8 * sk)) - 1
+    };
+    let lowest = block_start.saturating_sub(window).max(tables.frame_start);
+    let ilimit = block_end.saturating_sub(8);
+    let mut ip = block_start;
+    let mut anchor = block_start;
+    let mut rep1 = reps[0] as usize;
+    let mut rep_hits = 0u64;
+    let hs: &mut [u32] = &mut tables.hash;
+    let hl: &mut [u32] = &mut tables.hash_long;
+    // Both tables hold `1 << hash_log` slots and every hash below is shifted
+    // down to `hash_log` bits (see `put_h`), so no access is out of range.
+    debug_assert!(hs.len() == 1 << hlog && hl.len() == 1 << hlog);
+    macro_rules! get {
+        ($t:expr, $h:expr) => {{
+            let h = $h;
+            debug_assert!(h < $t.len());
+            *unsafe { $t.get_unchecked(h) }
+        }};
+    }
+    macro_rules! put {
+        ($t:expr, $h:expr, $v:expr) => {{
+            let h = $h;
+            debug_assert!(h < $t.len());
+            *unsafe { $t.get_unchecked_mut(h) } = $v;
+        }};
+    }
+    // A slot's value for position `p` with tag `t`, and a slot read back as
+    // (position + 1, tag matches).
+    let slot = |p: usize, t: u8| -> u32 {
+        if TAGS {
+            (((p as u32) + 1) & 0x00FF_FFFF) | (u32::from(t) << 24)
+        } else {
+            (p as u32) + 1
+        }
+    };
+    let unslot = |v: u32, t: u8| -> (usize, bool) {
+        if TAGS {
+            ((v & 0x00FF_FFFF) as usize, (v >> 24) as u8 == t)
+        } else {
+            (v as usize, true)
+        }
+    };
+    // No window test (see above); checked in debug builds. `c` is the slot's
+    // position + 1.
+    let near = |ip: usize, c: usize| -> bool {
+        debug_assert!(c <= lowest || ip + 1 - c <= window);
+        true
+    };
+    let ld32 = |i: usize| -> u32 { load_u64le(src, i) as u32 };
+    while ip <= ilimit {
+        // Every load and test first, without branches; one branch on "any hit".
+        let cur = load_u64le(src, ip);
+        let (h4, g4, h8) = dfast_hash_pair(src, ip, dtag_shift, smask, dlong_shift);
+        let (c4, t4) = unslot(get!(hs, h4), g4);
+        let (c8, t8) = unslot(get!(hl, h8), g4);
+        put!(hs, h4, slot(ip, g4));
+        put!(hl, h8, slot(ip, g4));
+        let at = ip + 1;
+        let back = at.wrapping_sub(rep1);
+        let rok = rep1.wrapping_sub(1) < at - lowest;
+        let ra = if rok { back } else { lowest };
+        let rhit = rok & (ld32(ra) == (cur >> 8) as u32);
+        let m8 = c8.wrapping_sub(1);
+        let ok8 = t8 & (c8 > lowest) & near(ip, c8);
+        let m4 = c4.wrapping_sub(1);
+        let ok4 = t4 & (c4 > lowest) & near(ip, c4);
+        let (hit8, hit4) = if TAGS {
+            if !(rhit | ok8 | ok4) {
+                ip += 1 + ((ip - anchor) >> 8);
+                continue;
+            }
+            (
+                ok8 && load_u64le(src, m8) == cur,
+                ok4 && (load_u64le(src, m4) ^ cur) & smask == 0,
+            )
+        } else {
+            let a8 = if ok8 { m8 } else { lowest };
+            let hit8 = ok8 & (load_u64le(src, a8) == cur);
+            let a4 = if ok4 { m4 } else { lowest };
+            let hit4 = ok4 & ((load_u64le(src, a4) ^ cur) & smask == 0);
+            if !(rhit | hit8 | hit4) {
+                ip += 1 + ((ip - anchor) >> 8);
+                continue;
+            }
+            (hit8, hit4)
+        };
+        if rhit {
+            if let Some(ml) = try_rep1(src, ip, rep1, lowest, block_end, ilimit) {
+                rep_hits += 1;
+                let mstart = ip + 1;
+                push_literals(&mut lits, src, anchor, mstart, lp_w);
+                seqs.push(Seq {
+                    litlen: (mstart - anchor) as u32,
+                    matchlen: ml as u32,
+                    offset: rep1 as u32,
+                });
+                ip = mstart + ml;
+                anchor = ip;
+                continue;
+            }
+        }
+        let (mut best_ip, mut best_m, mut best_ml) = (ip, 0usize, 0usize);
+        if hit8 {
+            best_m = m8;
+            best_ml = 8 + count_match_fast(src, best_m + 8, ip + 8, block_end);
+        } else if hit4 {
+            best_m = m4;
+            best_ml = sk + count_match_fast(src, best_m + sk, ip + sk, block_end);
+            if ip < ilimit {
+                let (_, g1, h8b) = dfast_hash_pair(src, ip + 1, dtag_shift, smask, dlong_shift);
+                let (c8b, t8b) = unslot(get!(hl, h8b), g1);
+                put!(hl, h8b, slot(ip + 1, g1));
+                if t8b
+                    && c8b > lowest
+                    && near(ip + 1, c8b)
+                    && load_u64le(src, c8b - 1) == load_u64le(src, ip + 1)
+                {
+                    let ml8 = 8 + count_match_fast(src, c8b - 1 + 8, ip + 1 + 8, block_end);
+                    if ml8 > best_ml {
+                        best_ip = ip + 1;
+                        best_m = c8b - 1;
+                        best_ml = ml8;
+                    }
+                }
+            }
+        }
+        if best_ml >= mls {
+            let found_ip = best_ip;
+            while best_ip > anchor && best_m > lowest && src[best_ip - 1] == src[best_m - 1] {
+                best_ip -= 1;
+                best_m -= 1;
+                best_ml += 1;
+            }
+            push_literals(&mut lits, src, anchor, best_ip, lp_w);
+            seqs.push(Seq {
+                litlen: (best_ip - anchor) as u32,
+                matchlen: best_ml as u32,
+                offset: (best_ip - best_m) as u32,
+            });
+            rep1 = best_ip - best_m;
+            let end = best_ip + best_ml;
+            // The shipped fill: short at found_ip + 2, long at ip + 2.
+            let (sa, la) = (found_ip + 2, ip + 2);
+            if sa <= ilimit {
+                let (h, t, _) = dfast_hash_pair(src, sa, dtag_shift, smask, dlong_shift);
+                put!(hs, h, slot(sa, t));
+            }
+            if la <= ilimit {
+                let (_, t, h) = dfast_hash_pair(src, la, dtag_shift, smask, dlong_shift);
+                put!(hl, h, slot(la, t));
             }
             ip = end;
             anchor = ip;
