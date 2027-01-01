@@ -177,10 +177,14 @@ fn find_dfast_lean_sel(
 }
 
 /// EXPERIMENT (exp/l3-lean): a frame that is one small block, with no history
-/// before it, takes the lean loop below.
+/// before it, takes the lean loop below. A block at 0 has none: after a
+/// dictionary's content or a prefix it starts later, and with `prime_only`
+/// (`frame_start` at the payload) `prime_tables` has already filled the slots
+/// with the prefix's positions, packed with their tags when the frame packs
+/// its tags, which the lean loops would read as plain positions.
 #[inline(always)]
 fn lean_ok(tables: &MatchTables, block_start: usize) -> bool {
-    (lean_all() || (tables.frame_ends && block_start == tables.frame_start))
+    (lean_all() || (tables.frame_ends && block_start == 0))
         && tables.hash_log <= lean_max_hlog()
         && lean_arm()
 }
@@ -714,7 +718,7 @@ fn find_dfast_lean4_fresh<const TAGS: bool, const INL: bool, const OPQ: bool>(
 ) -> (Vec<Seq>, Vec<u8>) {
     let mls = params.min_match.max(3) as usize;
     let block_len = block_end - block_start;
-    debug_assert!(block_start == tables.frame_start && block_len <= window);
+    debug_assert!(block_start == 0 && tables.frame_start == 0 && block_len <= window);
     debug_assert!(!TAGS || block_end < 0x00FF_FFFF);
     let (mut seqs, mut lits, g) =
         match dfast_finder_prologue(src, block_start, block_end, block_len, mls, tables) {
