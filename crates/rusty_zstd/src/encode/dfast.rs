@@ -100,11 +100,897 @@ pub(crate) fn find_dfast(
     // insert (`put_h_tag`/`put_hl_tag` per position), `dtag_on`, and the
     // after-match fill; the per-position path tested it and kept the
     // array-form state live for nothing. Two bodies, chosen once per block.
+    if lean_ok(tables, block_start) {
+        return find_dfast_lean_sel(src, block_start, block_end, window, params, tables, reps);
+    }
     if tables.pack_tags {
         go!(0, true)
     } else {
         go!(0, false)
     }
+}
+
+/// EXPERIMENT: picks the lean loop from `RZSTD_LEAN`. Outlined so the
+/// variants add one call to `find_dfast`, not their selection code.
+#[inline(never)]
+fn find_dfast_lean_sel(
+    src: &[u8],
+    block_start: usize,
+    block_end: usize,
+    window: usize,
+    params: CompressionParameters,
+    tables: &mut MatchTables,
+    reps: [u32; 3],
+) -> (Vec<Seq>, Vec<u8>) {
+    let v = lean_arm_v();
+    if v >= 2 {
+        // Variants 1 and 2 need a frame's only block from zero-filled
+        // tables; under RZSTD_LEAN_ALL they run as lean4.
+        let fresh = !lean_all();
+        if v >= 3 && fresh {
+            if v == 6 && block_end < 0x00FF_FFFF {
+                return find_dfast_lean4_fresh::<true, true, true>(
+                    src,
+                    block_start,
+                    block_end,
+                    window,
+                    params,
+                    tables,
+                    reps,
+                );
+            }
+            if v == 5 && block_end < 0x00FF_FFFF {
+                return find_dfast_lean4_fresh::<true, true, false>(
+                    src,
+                    block_start,
+                    block_end,
+                    window,
+                    params,
+                    tables,
+                    reps,
+                );
+            }
+            if v == 4 && block_end < 0x00FF_FFFF {
+                return find_dfast_lean4_fresh::<true, false, false>(
+                    src,
+                    block_start,
+                    block_end,
+                    window,
+                    params,
+                    tables,
+                    reps,
+                );
+            }
+            return find_dfast_lean4_fresh::<false, false, false>(
+                src,
+                block_start,
+                block_end,
+                window,
+                params,
+                tables,
+                reps,
+            );
+        }
+        return find_dfast_lean4(src, block_start, block_end, window, params, tables, reps);
+    }
+    find_dfast_lean(src, block_start, block_end, window, params, tables, reps)
+}
+
+/// EXPERIMENT (exp/l3-lean): a frame that is one small block, with no history
+/// before it, takes the lean loop below. A block at 0 has none: after a
+/// dictionary's content or a prefix it starts later, and with `prime_only`
+/// (`frame_start` at the payload) `prime_tables` has already filled the slots
+/// with the prefix's positions, packed with their tags when the frame packs
+/// its tags, which the lean loops would read as plain positions.
+#[inline(always)]
+fn lean_ok(tables: &MatchTables, block_start: usize) -> bool {
+    (lean_all() || (tables.frame_ends && block_start == 0))
+        && tables.hash_log <= lean_max_hlog()
+        && lean_arm()
+}
+
+/// EXPERIMENT: `RZSTD_LEAN=0` sends every block to the main loop (bench-arms
+/// builds only), so one binary can time both loops.
+fn lean_arm() -> bool {
+    lean_arm_v() != 0
+}
+
+/// EXPERIMENT: the largest table log the lean loop takes (`RZSTD_LEAN_HLOG`,
+/// default 14).
+fn lean_max_hlog() -> u32 {
+    #[cfg(feature = "std")]
+    {
+        use core::sync::atomic::Ordering;
+        let c = LEAN_HLOG.load(Ordering::Relaxed);
+        if c != 0 {
+            return c - 1;
+        }
+        let v: u32 = crate::env_knob_parse("RZSTD_LEAN_HLOG")
+            .unwrap_or(14)
+            .min(30);
+        LEAN_HLOG.store(v + 1, Ordering::Relaxed);
+        v
+    }
+    #[cfg(not(feature = "std"))]
+    14
+}
+#[cfg(feature = "std")]
+static LEAN_HLOG: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// EXPERIMENT: `RZSTD_LEAN_ALL=1` lets the lean loop take every block, not
+/// only a one-block frame's.
+fn lean_all() -> bool {
+    #[cfg(feature = "std")]
+    {
+        use core::sync::atomic::Ordering;
+        let c = LEAN_ALL.load(Ordering::Relaxed);
+        if c != 0 {
+            return c == 2;
+        }
+        let v = crate::env_knob_is1("RZSTD_LEAN_ALL");
+        LEAN_ALL.store(if v { 2 } else { 1 }, Ordering::Relaxed);
+        v
+    }
+    #[cfg(not(feature = "std"))]
+    false
+}
+#[cfg(feature = "std")]
+static LEAN_ALL: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+fn main_r2() -> bool {
+    #[cfg(feature = "std")]
+    {
+        use core::sync::atomic::Ordering;
+        let c = MAIN_R2.load(Ordering::Relaxed);
+        if c != 0 {
+            return c == 2;
+        }
+        let v = crate::env_knob_is1("RZSTD_MAIN_R2");
+        MAIN_R2.store(if v { 2 } else { 1 }, Ordering::Relaxed);
+        v
+    }
+    #[cfg(not(feature = "std"))]
+    false
+}
+#[cfg(feature = "std")]
+static MAIN_R2: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+fn lean_r2() -> bool {
+    #[cfg(feature = "std")]
+    {
+        use core::sync::atomic::Ordering;
+        let c = LEAN_R2.load(Ordering::Relaxed);
+        if c != 0 {
+            return c == 2;
+        }
+        let v = crate::env_knob_is1("RZSTD_LEAN_R2");
+        LEAN_R2.store(if v { 2 } else { 1 }, Ordering::Relaxed);
+        v
+    }
+    #[cfg(not(feature = "std"))]
+    false
+}
+#[cfg(feature = "std")]
+static LEAN_R2: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+fn lean_h5() -> bool {
+    #[cfg(feature = "std")]
+    {
+        use core::sync::atomic::Ordering;
+        let c = LEAN_H5.load(Ordering::Relaxed);
+        if c != 0 {
+            return c == 2;
+        }
+        let v = crate::env_knob_is1("RZSTD_LEAN_H5");
+        LEAN_H5.store(if v { 2 } else { 1 }, Ordering::Relaxed);
+        v
+    }
+    #[cfg(not(feature = "std"))]
+    false
+}
+#[cfg(feature = "std")]
+static LEAN_H5: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+/// 0 main loop, 1 lean (default), 2 lean4, 3 lean4 without the window
+/// tests, 4 that with tagged slots, 5 that with the match length counted
+/// inline, 6 that with the hash multipliers held as values.
+fn lean_arm_v() -> u8 {
+    #[cfg(feature = "std")]
+    {
+        use core::sync::atomic::Ordering;
+        let c = LEAN_ARM.load(Ordering::Relaxed);
+        if c != 0 {
+            return c - 1;
+        }
+        let v: u8 = crate::env_knob_parse("RZSTD_LEAN").unwrap_or(1).min(6);
+        LEAN_ARM.store(v + 1, Ordering::Relaxed);
+        v
+    }
+    #[cfg(not(feature = "std"))]
+    1
+}
+#[cfg(feature = "std")]
+static LEAN_ARM: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+/// EXPERIMENT: a plain double-fast pass. Step 1, accelerating as the main
+/// loop does; untagged slots (`pos + 1`, 0 empty); no speculative pipe; the
+/// long table is probed at `ip + 1` only after a short match at `ip`.
+#[inline(never)]
+#[allow(unsafe_code)]
+fn find_dfast_lean(
+    src: &[u8],
+    block_start: usize,
+    block_end: usize,
+    window: usize,
+    params: CompressionParameters,
+    tables: &mut MatchTables,
+    reps: [u32; 3],
+) -> (Vec<Seq>, Vec<u8>) {
+    let mls = params.min_match.max(3) as usize;
+    let block_len = block_end - block_start;
+    let (mut seqs, mut lits, g) =
+        match dfast_finder_prologue(src, block_start, block_end, block_len, mls, tables) {
+            Ok(t) => t,
+            Err(out) => return out,
+        };
+    let lp_w = if g.lp { LIT_PUSH_WIDTH } else { 0 };
+    let hlog = tables.hash_log;
+    let dtag_shift = 32u32.saturating_sub(hlog.min(32));
+    let dlong_shift = 64u32.saturating_sub(hlog.min(32));
+    let sk = 8.min(mls);
+    let smask = if sk == 8 {
+        u64::MAX
+    } else {
+        (1u64 << (8 * sk)) - 1
+    };
+    let lowest = block_start.saturating_sub(window).max(tables.frame_start);
+    let ilimit = block_end.saturating_sub(8);
+    let mut ip = block_start;
+    let mut anchor = block_start;
+    let mut rep1 = reps[0] as usize;
+    // EXPERIMENT (`RZSTD_LEAN_R2=1`): the second repeat offset, tested where
+    // each match ends (RFC 8878 3.1.1.5: after a zero-literal sequence,
+    // offset value 1 means Repeated_Offset2, the cheapest code there is).
+    let r2_on = lean_r2();
+    let mut rep2 = reps[1] as usize;
+    let mut rep_hits = 0u64;
+    // EXPERIMENT: `RZSTD_LEAN_H5=1` indexes the short table by all `mls`
+    // bytes instead of 4.
+    let h5 = lean_h5();
+    let sshift = 64 - hlog.min(32);
+    let sidx = |v: u64, h4: usize| -> usize {
+        if h5 {
+            ((v & smask).wrapping_mul(FAST_HASH_PRIME64) >> sshift) as usize
+        } else {
+            h4
+        }
+    };
+    let hs: &mut [u32] = &mut tables.hash;
+    let hl: &mut [u32] = &mut tables.hash_long;
+    // Both tables hold `1 << hash_log` slots and every hash below is shifted
+    // down to `hash_log` bits (see `put_h`), so no access is out of range.
+    debug_assert!(hs.len() == 1 << hlog && hl.len() == 1 << hlog);
+    macro_rules! get {
+        ($t:expr, $h:expr) => {{
+            let h = $h;
+            debug_assert!(h < $t.len());
+            *unsafe { $t.get_unchecked(h) } as usize
+        }};
+    }
+    macro_rules! put {
+        ($t:expr, $h:expr, $v:expr) => {{
+            let h = $h;
+            debug_assert!(h < $t.len());
+            *unsafe { $t.get_unchecked_mut(h) } = ($v) as u32;
+        }};
+    }
+    macro_rules! rep2_run {
+        () => {
+            while r2_on && ip <= ilimit && rep2 != 0 && ip >= lowest + rep2 {
+                let back = ip - rep2;
+                if load_u64le(src, back) as u32 != load_u64le(src, ip) as u32 {
+                    break;
+                }
+                let ml = 4 + count_match_fast(src, back + 4, ip + 4, block_end);
+                put!(
+                    hs,
+                    sidx(
+                        load_u64le(src, ip),
+                        dfast_hash_pair(src, ip, dtag_shift, smask, dlong_shift).0
+                    ),
+                    ip + 1
+                );
+                put!(
+                    hl,
+                    dfast_hash_pair(src, ip, dtag_shift, smask, dlong_shift).2,
+                    ip + 1
+                );
+                seqs.push(Seq {
+                    litlen: 0,
+                    matchlen: ml as u32,
+                    offset: rep2 as u32,
+                });
+                core::mem::swap(&mut rep1, &mut rep2);
+                ip += ml;
+                anchor = ip;
+            }
+        };
+    }
+    while ip <= ilimit {
+        if let Some(ml) = try_rep1(src, ip, rep1, lowest, block_end, ilimit) {
+            rep_hits += 1;
+            let mstart = ip + 1;
+            push_literals(&mut lits, src, anchor, mstart, lp_w);
+            seqs.push(Seq {
+                litlen: (mstart - anchor) as u32,
+                matchlen: ml as u32,
+                offset: rep1 as u32,
+            });
+            ip = mstart + ml;
+            anchor = ip;
+            rep2_run!();
+            continue;
+        }
+        let cur = load_u64le(src, ip);
+        let (h4, _, h8) = dfast_hash_pair(src, ip, dtag_shift, smask, dlong_shift);
+        let h4 = sidx(cur, h4);
+        let c4 = get!(hs, h4);
+        let c8 = get!(hl, h8);
+        put!(hs, h4, ip + 1);
+        put!(hl, h8, ip + 1);
+        let (mut best_ip, mut best_m, mut best_ml) = (ip, 0usize, 0usize);
+        if c8 > lowest && ip - (c8 - 1) <= window && load_u64le(src, c8 - 1) == cur {
+            best_m = c8 - 1;
+            best_ml = 8 + count_match_fast(src, best_m + 8, ip + 8, block_end);
+        } else if c4 > lowest
+            && ip - (c4 - 1) <= window
+            && (load_u64le(src, c4 - 1) ^ cur) & smask == 0
+        {
+            best_m = c4 - 1;
+            best_ml = sk + count_match_fast(src, best_m + sk, ip + sk, block_end);
+            if ip < ilimit {
+                let h8b = hash8_shift(src, ip + 1, dlong_shift);
+                let c8b = get!(hl, h8b);
+                put!(hl, h8b, ip + 2);
+                if c8b > lowest
+                    && ip + 1 - (c8b - 1) <= window
+                    && load_u64le(src, c8b - 1) == load_u64le(src, ip + 1)
+                {
+                    let ml8 = 8 + count_match_fast(src, c8b - 1 + 8, ip + 1 + 8, block_end);
+                    if ml8 > best_ml {
+                        best_ip = ip + 1;
+                        best_m = c8b - 1;
+                        best_ml = ml8;
+                    }
+                }
+            }
+        }
+        if best_ml >= mls {
+            let found_ip = best_ip;
+            while best_ip > anchor && best_m > lowest && src[best_ip - 1] == src[best_m - 1] {
+                best_ip -= 1;
+                best_m -= 1;
+                best_ml += 1;
+            }
+            push_literals(&mut lits, src, anchor, best_ip, lp_w);
+            seqs.push(Seq {
+                litlen: (best_ip - anchor) as u32,
+                matchlen: best_ml as u32,
+                offset: (best_ip - best_m) as u32,
+            });
+            let off = best_ip - best_m;
+            if off != rep1 {
+                rep2 = rep1;
+                rep1 = off;
+            }
+            let end = best_ip + best_ml;
+            // The shipped fill: short at found_ip + 2, long at ip + 2.
+            let (sa, la) = (found_ip + 2, ip + 2);
+            if sa <= ilimit {
+                let hsa = dfast_hash_pair(src, sa, dtag_shift, smask, dlong_shift).0;
+                put!(hs, sidx(load_u64le(src, sa), hsa), sa + 1);
+            }
+            if la <= ilimit {
+                put!(
+                    hl,
+                    dfast_hash_pair(src, la, dtag_shift, smask, dlong_shift).2,
+                    la + 1
+                );
+            }
+            ip = end;
+            anchor = ip;
+            rep2_run!();
+        } else {
+            ip += 1 + ((ip - anchor) >> 8);
+        }
+    }
+    dfast_finder_epilogue(
+        tables, src, &seqs, &mut lits, anchor, block_end, rep_hits, 0, 0, false, 0, 0, 0, 0, 0, 0,
+    );
+    (seqs, lits)
+}
+
+/// EXPERIMENT: lean with one decision branch per position.
+#[inline(never)]
+#[allow(unsafe_code)]
+fn find_dfast_lean4(
+    src: &[u8],
+    block_start: usize,
+    block_end: usize,
+    window: usize,
+    params: CompressionParameters,
+    tables: &mut MatchTables,
+    reps: [u32; 3],
+) -> (Vec<Seq>, Vec<u8>) {
+    let mls = params.min_match.max(3) as usize;
+    let block_len = block_end - block_start;
+    let (mut seqs, mut lits, g) =
+        match dfast_finder_prologue(src, block_start, block_end, block_len, mls, tables) {
+            Ok(t) => t,
+            Err(out) => return out,
+        };
+    let lp_w = if g.lp { LIT_PUSH_WIDTH } else { 0 };
+    let hlog = tables.hash_log;
+    let dtag_shift = 32u32.saturating_sub(hlog.min(32));
+    let dlong_shift = 64u32.saturating_sub(hlog.min(32));
+    let sk = 8.min(mls);
+    let smask = if sk == 8 {
+        u64::MAX
+    } else {
+        (1u64 << (8 * sk)) - 1
+    };
+    let lowest = block_start.saturating_sub(window).max(tables.frame_start);
+    let ilimit = block_end.saturating_sub(8);
+    let mut ip = block_start;
+    let mut anchor = block_start;
+    let mut rep1 = reps[0] as usize;
+    let mut rep_hits = 0u64;
+    let hs: &mut [u32] = &mut tables.hash;
+    let hl: &mut [u32] = &mut tables.hash_long;
+    // Both tables hold `1 << hash_log` slots and every hash below is shifted
+    // down to `hash_log` bits (see `put_h`), so no access is out of range.
+    debug_assert!(hs.len() == 1 << hlog && hl.len() == 1 << hlog);
+    macro_rules! get {
+        ($t:expr, $h:expr) => {{
+            let h = $h;
+            debug_assert!(h < $t.len());
+            *unsafe { $t.get_unchecked(h) } as usize
+        }};
+    }
+    macro_rules! put {
+        ($t:expr, $h:expr, $v:expr) => {{
+            let h = $h;
+            debug_assert!(h < $t.len());
+            *unsafe { $t.get_unchecked_mut(h) } = ($v) as u32;
+        }};
+    }
+    let ld32 = |i: usize| -> u32 { load_u64le(src, i) as u32 };
+    while ip <= ilimit {
+        // Every load and test first, without branches; one branch on "any hit".
+        let cur = load_u64le(src, ip);
+        let (h4, _, h8) = dfast_hash_pair(src, ip, dtag_shift, smask, dlong_shift);
+        let c4 = get!(hs, h4);
+        let c8 = get!(hl, h8);
+        put!(hs, h4, ip + 1);
+        put!(hl, h8, ip + 1);
+        let at = ip + 1;
+        let back = at.wrapping_sub(rep1);
+        let rok = (rep1 != 0) & (at >= rep1) & (back >= lowest);
+        let ra = if rok { back } else { lowest };
+        let rhit = rok & (ld32(ra) == (cur >> 8) as u32);
+        let m8 = c8.wrapping_sub(1);
+        let ok8 = (c8 > lowest) & (ip.wrapping_sub(m8) <= window);
+        let a8 = if ok8 { m8 } else { lowest };
+        let hit8 = ok8 & (load_u64le(src, a8) == cur);
+        let m4 = c4.wrapping_sub(1);
+        let ok4 = (c4 > lowest) & (ip.wrapping_sub(m4) <= window);
+        let a4 = if ok4 { m4 } else { lowest };
+        let hit4 = ok4 & ((load_u64le(src, a4) ^ cur) & smask == 0);
+        if !(rhit | hit8 | hit4) {
+            ip += 1 + ((ip - anchor) >> 8);
+            continue;
+        }
+        if rhit {
+            if let Some(ml) = try_rep1(src, ip, rep1, lowest, block_end, ilimit) {
+                rep_hits += 1;
+                let mstart = ip + 1;
+                push_literals(&mut lits, src, anchor, mstart, lp_w);
+                seqs.push(Seq {
+                    litlen: (mstart - anchor) as u32,
+                    matchlen: ml as u32,
+                    offset: rep1 as u32,
+                });
+                ip = mstart + ml;
+                anchor = ip;
+                continue;
+            }
+        }
+        let (mut best_ip, mut best_m, mut best_ml) = (ip, 0usize, 0usize);
+        if hit8 {
+            best_m = m8;
+            best_ml = 8 + count_match_fast(src, best_m + 8, ip + 8, block_end);
+        } else if hit4 {
+            best_m = m4;
+            best_ml = sk + count_match_fast(src, best_m + sk, ip + sk, block_end);
+            if ip < ilimit {
+                let h8b = hash8_shift(src, ip + 1, dlong_shift);
+                let c8b = get!(hl, h8b);
+                put!(hl, h8b, ip + 2);
+                if c8b > lowest
+                    && ip + 1 - (c8b - 1) <= window
+                    && load_u64le(src, c8b - 1) == load_u64le(src, ip + 1)
+                {
+                    let ml8 = 8 + count_match_fast(src, c8b - 1 + 8, ip + 1 + 8, block_end);
+                    if ml8 > best_ml {
+                        best_ip = ip + 1;
+                        best_m = c8b - 1;
+                        best_ml = ml8;
+                    }
+                }
+            }
+        }
+        if best_ml >= mls {
+            let found_ip = best_ip;
+            while best_ip > anchor && best_m > lowest && src[best_ip - 1] == src[best_m - 1] {
+                best_ip -= 1;
+                best_m -= 1;
+                best_ml += 1;
+            }
+            push_literals(&mut lits, src, anchor, best_ip, lp_w);
+            seqs.push(Seq {
+                litlen: (best_ip - anchor) as u32,
+                matchlen: best_ml as u32,
+                offset: (best_ip - best_m) as u32,
+            });
+            rep1 = best_ip - best_m;
+            let end = best_ip + best_ml;
+            // The shipped fill: short at found_ip + 2, long at ip + 2.
+            let (sa, la) = (found_ip + 2, ip + 2);
+            if sa <= ilimit {
+                put!(
+                    hs,
+                    dfast_hash_pair(src, sa, dtag_shift, smask, dlong_shift).0,
+                    sa + 1
+                );
+            }
+            if la <= ilimit {
+                put!(
+                    hl,
+                    dfast_hash_pair(src, la, dtag_shift, smask, dlong_shift).2,
+                    la + 1
+                );
+            }
+            ip = end;
+            anchor = ip;
+        } else {
+            ip += 1 + ((ip - anchor) >> 8);
+        }
+    }
+    dfast_finder_epilogue(
+        tables, src, &seqs, &mut lits, anchor, block_end, rep_hits, 0, 0, false, 0, 0, 0, 0, 0, 0,
+    );
+    (seqs, lits)
+}
+
+/// EXPERIMENT: lean4 on a frame's only block, without the window tests
+/// (`RZSTD_LEAN=3`, variant 1 on #75), and with tagged slots as well when
+/// `TAGS` (`RZSTD_LEAN=4`, variant 2).
+///
+/// Without window tests: this runs only on a frame's only block, from
+/// tables the frame zero-filled (`lean_ok` without `RZSTD_LEAN_ALL`). There
+/// every slot above `lowest` was written earlier in this block, so
+/// `ip - m < block_len`, and a block never exceeds the window
+/// (`frame_block_max`). The repeat offset keeps one test: a dictionary with
+/// entropy tables but no content reaches here at position 0 with the
+/// dictionary's offsets, so `1 <= rep1 <= ip + 1 - lowest` is still needed,
+/// now as one unsigned compare.
+///
+/// `TAGS` keeps the main loop's packed form: `pos + 1` in the low 24 bits
+/// and the `min_match`-byte tag on top. The branch on "any hit" then reads
+/// only the slots and the repeat bytes, and loads candidate bytes only
+/// after it. A match needs the first `min_match` bytes equal (8 for a long
+/// one, and `min_match <= 8`), so a tag mismatch never hides one: both
+/// variants give lean4's bytes.
+///
+/// `INL` (`RZSTD_LEAN=5`, with `TAGS`) counts match lengths with
+/// `count_fwd` and tests the repeat offset with `try_rep1_fwd`, both inline,
+/// in place of `count_match_fast` and `try_rep1`, whose long-match tails are
+/// calls. With no call left on the match path, LLVM keeps more of the
+/// loop's values in registers on aarch64: the hash multipliers and loop
+/// bounds are no longer rebuilt or reloaded at every position. Same lengths,
+/// so the same bytes.
+///
+/// `OPQ` (`RZSTD_LEAN=6`, with `TAGS` and `INL`) also passes the three hash
+/// multipliers through `black_box` once per block. LLVM otherwise treats
+/// them as constants and rebuilds two of them (six `mov`/`movk` on aarch64)
+/// at every position rather than keep them in registers; as opaque values
+/// they are held or reloaded (one `ldp`). Same products, so the same bytes.
+#[inline(never)]
+#[allow(unsafe_code)]
+fn find_dfast_lean4_fresh<const TAGS: bool, const INL: bool, const OPQ: bool>(
+    src: &[u8],
+    block_start: usize,
+    block_end: usize,
+    window: usize,
+    params: CompressionParameters,
+    tables: &mut MatchTables,
+    reps: [u32; 3],
+) -> (Vec<Seq>, Vec<u8>) {
+    let mls = params.min_match.max(3) as usize;
+    let block_len = block_end - block_start;
+    debug_assert!(block_start == 0 && tables.frame_start == 0 && block_len <= window);
+    debug_assert!(!TAGS || block_end < 0x00FF_FFFF);
+    let (mut seqs, mut lits, g) =
+        match dfast_finder_prologue(src, block_start, block_end, block_len, mls, tables) {
+            Ok(t) => t,
+            Err(out) => return out,
+        };
+    let lp_w = if g.lp { LIT_PUSH_WIDTH } else { 0 };
+    let hlog = tables.hash_log;
+    let dtag_shift = 32u32.saturating_sub(hlog.min(32));
+    let dlong_shift = 64u32.saturating_sub(hlog.min(32));
+    let sk = 8.min(mls);
+    let smask = if sk == 8 {
+        u64::MAX
+    } else {
+        (1u64 << (8 * sk)) - 1
+    };
+    let lowest = block_start.saturating_sub(window).max(tables.frame_start);
+    let ilimit = block_end.saturating_sub(8);
+    let mut ip = block_start;
+    let mut anchor = block_start;
+    let mut rep1 = reps[0] as usize;
+    let mut rep_hits = 0u64;
+    let hs: &mut [u32] = &mut tables.hash;
+    let hl: &mut [u32] = &mut tables.hash_long;
+    // Both tables hold `1 << hash_log` slots and every hash below is shifted
+    // down to `hash_log` bits (see `put_h`), so no access is out of range.
+    debug_assert!(hs.len() == 1 << hlog && hl.len() == 1 << hlog);
+    macro_rules! get {
+        ($t:expr, $h:expr) => {{
+            let h = $h;
+            debug_assert!(h < $t.len());
+            *unsafe { $t.get_unchecked(h) }
+        }};
+    }
+    macro_rules! put {
+        ($t:expr, $h:expr, $v:expr) => {{
+            let h = $h;
+            debug_assert!(h < $t.len());
+            *unsafe { $t.get_unchecked_mut(h) } = $v;
+        }};
+    }
+    // A slot's value for position `p` with tag `t`, and a slot read back as
+    // (position + 1, tag matches).
+    let slot = |p: usize, t: u8| -> u32 {
+        if TAGS {
+            (((p as u32) + 1) & 0x00FF_FFFF) | (u32::from(t) << 24)
+        } else {
+            (p as u32) + 1
+        }
+    };
+    let unslot = |v: u32, t: u8| -> (usize, bool) {
+        if TAGS {
+            ((v & 0x00FF_FFFF) as usize, (v >> 24) as u8 == t)
+        } else {
+            (v as usize, true)
+        }
+    };
+    // No window test (see above); checked in debug builds. `c` is the slot's
+    // position + 1.
+    let near = |ip: usize, c: usize| -> bool {
+        debug_assert!(c <= lowest || ip + 1 - c <= window);
+        true
+    };
+    let ld32 = |i: usize| -> u32 { load_u64le(src, i) as u32 };
+    // `dfast_hash_pair`'s three hashes, from multipliers LLVM cannot fold
+    // when `OPQ`. The `OPQ` branch restates its body, so debug builds check
+    // that the two agree at every position.
+    const LONG_PRIME: u64 = 0xCF1B_BCDC_B7A5_6463;
+    let (p4, pt, pl) = if OPQ {
+        core::hint::black_box((HASH4_PRIME, FAST_HASH_PRIME64, LONG_PRIME))
+    } else {
+        (HASH4_PRIME, FAST_HASH_PRIME64, LONG_PRIME)
+    };
+    let hp = |pos: usize| -> (usize, u8, usize) {
+        if OPQ {
+            let v = load_u64le(src, pos);
+            let hv4 = (v as u32).wrapping_mul(p4);
+            let tv = (v & smask).wrapping_mul(pt);
+            debug_assert!(dlong_shift < 64);
+            let h8 = (v.wrapping_mul(pl) >> dlong_shift) as usize;
+            let r = ((hv4 >> dtag_shift) as usize, (tv >> 56) as u8, h8);
+            debug_assert_eq!(r, dfast_hash_pair(src, pos, dtag_shift, smask, dlong_shift));
+            r
+        } else {
+            dfast_hash_pair(src, pos, dtag_shift, smask, dlong_shift)
+        }
+    };
+    // The common length of `src[m..]` and `src[at..]`, at most `block_end - at`.
+    let cm = |m: usize, at: usize| -> usize {
+        if INL {
+            count_fwd(src, m, at, block_end)
+        } else {
+            count_match_fast(src, m, at, block_end)
+        }
+    };
+    while ip <= ilimit {
+        // Every load and test first, without branches; one branch on "any hit".
+        let cur = load_u64le(src, ip);
+        let (h4, g4, h8) = hp(ip);
+        let (c4, t4) = unslot(get!(hs, h4), g4);
+        let (c8, t8) = unslot(get!(hl, h8), g4);
+        put!(hs, h4, slot(ip, g4));
+        put!(hl, h8, slot(ip, g4));
+        let at = ip + 1;
+        let back = at.wrapping_sub(rep1);
+        let rok = rep1.wrapping_sub(1) < at - lowest;
+        let ra = if rok { back } else { lowest };
+        let rhit = rok & (ld32(ra) == (cur >> 8) as u32);
+        let m8 = c8.wrapping_sub(1);
+        let ok8 = t8 & (c8 > lowest) & near(ip, c8);
+        let m4 = c4.wrapping_sub(1);
+        let ok4 = t4 & (c4 > lowest) & near(ip, c4);
+        let (hit8, hit4) = if TAGS {
+            if !(rhit | ok8 | ok4) {
+                ip += 1 + ((ip - anchor) >> 8);
+                continue;
+            }
+            (
+                ok8 && load_u64le(src, m8) == cur,
+                ok4 && (load_u64le(src, m4) ^ cur) & smask == 0,
+            )
+        } else {
+            let a8 = if ok8 { m8 } else { lowest };
+            let hit8 = ok8 & (load_u64le(src, a8) == cur);
+            let a4 = if ok4 { m4 } else { lowest };
+            let hit4 = ok4 & ((load_u64le(src, a4) ^ cur) & smask == 0);
+            if !(rhit | hit8 | hit4) {
+                ip += 1 + ((ip - anchor) >> 8);
+                continue;
+            }
+            (hit8, hit4)
+        };
+        if rhit {
+            let r = if INL {
+                try_rep1_fwd(src, ip, rep1, lowest, block_end, ilimit)
+            } else {
+                try_rep1(src, ip, rep1, lowest, block_end, ilimit)
+            };
+            if let Some(ml) = r {
+                rep_hits += 1;
+                let mstart = ip + 1;
+                push_literals(&mut lits, src, anchor, mstart, lp_w);
+                seqs.push(Seq {
+                    litlen: (mstart - anchor) as u32,
+                    matchlen: ml as u32,
+                    offset: rep1 as u32,
+                });
+                ip = mstart + ml;
+                anchor = ip;
+                continue;
+            }
+        }
+        let (mut best_ip, mut best_m, mut best_ml) = (ip, 0usize, 0usize);
+        if hit8 {
+            best_m = m8;
+            best_ml = 8 + cm(best_m + 8, ip + 8);
+        } else if hit4 {
+            best_m = m4;
+            best_ml = sk + cm(best_m + sk, ip + sk);
+            if ip < ilimit {
+                let (_, g1, h8b) = hp(ip + 1);
+                let (c8b, t8b) = unslot(get!(hl, h8b), g1);
+                put!(hl, h8b, slot(ip + 1, g1));
+                if t8b
+                    && c8b > lowest
+                    && near(ip + 1, c8b)
+                    && load_u64le(src, c8b - 1) == load_u64le(src, ip + 1)
+                {
+                    let ml8 = 8 + cm(c8b - 1 + 8, ip + 1 + 8);
+                    if ml8 > best_ml {
+                        best_ip = ip + 1;
+                        best_m = c8b - 1;
+                        best_ml = ml8;
+                    }
+                }
+            }
+        }
+        if best_ml >= mls {
+            let found_ip = best_ip;
+            while best_ip > anchor && best_m > lowest && src[best_ip - 1] == src[best_m - 1] {
+                best_ip -= 1;
+                best_m -= 1;
+                best_ml += 1;
+            }
+            push_literals(&mut lits, src, anchor, best_ip, lp_w);
+            seqs.push(Seq {
+                litlen: (best_ip - anchor) as u32,
+                matchlen: best_ml as u32,
+                offset: (best_ip - best_m) as u32,
+            });
+            rep1 = best_ip - best_m;
+            let end = best_ip + best_ml;
+            // The shipped fill: short at found_ip + 2, long at ip + 2.
+            let (sa, la) = (found_ip + 2, ip + 2);
+            if sa <= ilimit {
+                let (h, t, _) = hp(sa);
+                put!(hs, h, slot(sa, t));
+            }
+            if la <= ilimit {
+                let (_, t, h) = hp(la);
+                put!(hl, h, slot(la, t));
+            }
+            ip = end;
+            anchor = ip;
+        } else {
+            ip += 1 + ((ip - anchor) >> 8);
+        }
+    }
+    dfast_finder_epilogue(
+        tables, src, &seqs, &mut lits, anchor, block_end, rep_hits, 0, 0, false, 0, 0, 0, 0, 0, 0,
+    );
+    (seqs, lits)
+}
+
+/// EXPERIMENT (`RZSTD_LEAN=5` and 6): `count_match_fast` without the call: the
+/// length of the common prefix of `src[m..]` and `src[ip..]`, at most
+/// `limit - ip`, eight bytes at a time and then byte by byte. Same result.
+#[inline(always)]
+fn count_fwd(src: &[u8], m: usize, ip: usize, limit: usize) -> usize {
+    debug_assert!(limit <= src.len() && m <= ip);
+    let mut n = 0usize;
+    while ip + n + 8 <= limit {
+        let x = load_u64le(src, m + n) ^ load_u64le(src, ip + n);
+        if x != 0 {
+            return n + (x.trailing_zeros() as usize >> 3);
+        }
+        n += 8;
+    }
+    while ip + n < limit && src[m + n] == src[ip + n] {
+        n += 1;
+    }
+    n
+}
+
+/// EXPERIMENT (`RZSTD_LEAN=5` and 6): `try_rep1` (and `rep1_len_w`) with
+/// `count_fwd` for the tail. Same result.
+#[inline(always)]
+fn try_rep1_fwd(
+    src: &[u8],
+    ip: usize,
+    rep1: usize,
+    lowest: usize,
+    block_end: usize,
+    ilimit: usize,
+) -> Option<usize> {
+    let at = ip + 1;
+    if rep1 == 0 || ip > ilimit || at < rep1 {
+        return None;
+    }
+    let back = at - rep1;
+    if back < lowest {
+        return None;
+    }
+    // As in `try_rep1`: the caller's `ilimit` is `block_end - 8`, so the
+    // width test is `at + 8 <= block_end`.
+    debug_assert!(at + 4 <= block_end && back < at);
+    debug_assert_eq!(ip < ilimit, at + 8 <= block_end);
+    if ip < ilimit {
+        let x = load_u64le(src, back) ^ load_u64le(src, at);
+        if x as u32 != 0 {
+            return None;
+        }
+        return Some(if x != 0 {
+            (x.trailing_zeros() as usize) >> 3
+        } else {
+            8 + count_fwd(src, back + 8, at + 8, block_end)
+        });
+    }
+    if crate::simd::load_u32_le(src, back) != crate::simd::load_u32_le(src, at) {
+        return None;
+    }
+    Some(4 + count_fwd(src, back + 4, at + 4, block_end))
 }
 
 /// GATE 4/5 EXTENDED TO L3 -- the DEFAULT level's finder.
@@ -693,6 +1579,10 @@ pub(crate) fn find_dfast_impl_inner<const HLOG: u32, const PACKED: bool>(
     // makes an immediate shut safe.
     let use_rep = rep_search_on(tables.rep_yield, params.strategy) || tables.rep_probe == 0;
     let mut rep1 = reps[0] as usize;
+    // EXPERIMENT (`RZSTD_MAIN_R2=1`): the second repeat offset at each match
+    // end, as in the lean loop.
+    let r2_on = main_r2();
+    let mut rep2 = reps[1] as usize;
     #[cfg(feature = "profile")]
     let mut r2 = Rep2Probe::new(reps);
     let mut rep_hits = 0u64;
@@ -914,6 +1804,35 @@ pub(crate) fn find_dfast_impl_inner<const HLOG: u32, const PACKED: bool>(
     //   * The HLOG axis back, `hash_log` 17 and 18 as consts (W11 refuted its
     //     removal on STATIC counts): match-find executed +1.1..+4.2% on all six
     //     corpora at L3 and L4. Immediates did not buy back the registers.
+    macro_rules! main_rep2_run {
+        () => {
+            while r2_on && ip <= ilimit && rep2 != 0 && ip >= lowest_rep + rep2 {
+                let back = ip - rep2;
+                if load_u64le(src, back) as u32 != load_u64le(src, ip) as u32 {
+                    break;
+                }
+                let ml = 4 + count_match_fast(src, back + 4, ip + 4, block_end);
+                let (h, g) = hash4_tag_mls(src, ip, dtag_shift, smask);
+                tables.put_h_tag(h, ip, g, fill_packed, fill_stag_live);
+                let gl = if fill_packed || fill_ltag_live { g } else { 0 };
+                tables.put_hl_tag(
+                    hash8_shift(src, ip, dlong_shift),
+                    ip,
+                    gl,
+                    fill_packed,
+                    fill_ltag_live,
+                );
+                seqs.push(Seq {
+                    litlen: 0,
+                    matchlen: ml as u32,
+                    offset: rep2 as u32,
+                });
+                core::mem::swap(&mut rep1, &mut rep2);
+                ip += ml;
+                anchor = ip;
+            }
+        };
+    }
     while ip <= ilimit {
         #[cfg(feature = "profile")]
         if COUNT {
@@ -937,6 +1856,7 @@ pub(crate) fn find_dfast_impl_inner<const HLOG: u32, const PACKED: bool>(
                 });
                 ip = mstart + ml;
                 anchor = ip;
+                main_rep2_run!();
                 #[cfg(feature = "profile")]
                 r2.after(&seqs, src, ip, lowest_rep, ilimit, block_end);
                 // W8: see `spec_dropped`.
@@ -1392,7 +2312,11 @@ pub(crate) fn find_dfast_impl_inner<const HLOG: u32, const PACKED: bool>(
                 matchlen: best_ml as u32,
                 offset: (best_ip - best_m) as u32,
             });
-            rep1 = best_ip - best_m;
+            let off = best_ip - best_m;
+            if off != rep1 {
+                rep2 = rep1;
+                rep1 = off;
+            }
             if COUNT {
                 hits += 1;
             }
@@ -1443,6 +2367,7 @@ pub(crate) fn find_dfast_impl_inner<const HLOG: u32, const PACKED: bool>(
             }
             ip = end;
             anchor = ip;
+            main_rep2_run!();
             #[cfg(feature = "profile")]
             r2.after(&seqs, src, ip, lowest_rep, ilimit, block_end);
             // The two fills rewrite many entries, so anything speculated before
