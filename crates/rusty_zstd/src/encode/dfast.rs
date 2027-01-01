@@ -128,8 +128,8 @@ fn find_dfast_lean_sel(
         // tables; under RZSTD_LEAN_ALL they run as lean4.
         let fresh = !lean_all();
         if v >= 3 && fresh {
-            if v == 4 && block_end < 0x00FF_FFFF {
-                return find_dfast_lean4_fresh::<true>(
+            if v == 6 && block_end < 0x00FF_FFFF {
+                return find_dfast_lean4_fresh::<true, true, true>(
                     src,
                     block_start,
                     block_end,
@@ -139,7 +139,29 @@ fn find_dfast_lean_sel(
                     reps,
                 );
             }
-            return find_dfast_lean4_fresh::<false>(
+            if v == 5 && block_end < 0x00FF_FFFF {
+                return find_dfast_lean4_fresh::<true, true, false>(
+                    src,
+                    block_start,
+                    block_end,
+                    window,
+                    params,
+                    tables,
+                    reps,
+                );
+            }
+            if v == 4 && block_end < 0x00FF_FFFF {
+                return find_dfast_lean4_fresh::<true, false, false>(
+                    src,
+                    block_start,
+                    block_end,
+                    window,
+                    params,
+                    tables,
+                    reps,
+                );
+            }
+            return find_dfast_lean4_fresh::<false, false, false>(
                 src,
                 block_start,
                 block_end,
@@ -266,7 +288,8 @@ fn lean_h5() -> bool {
 static LEAN_H5: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
 
 /// 0 main loop, 1 lean (default), 2 lean4, 3 lean4 without the window
-/// tests, 4 that with tagged slots.
+/// tests, 4 that with tagged slots, 5 that with the match length counted
+/// inline, 6 that with the hash multipliers held as values.
 fn lean_arm_v() -> u8 {
     #[cfg(feature = "std")]
     {
@@ -275,7 +298,7 @@ fn lean_arm_v() -> u8 {
         if c != 0 {
             return c - 1;
         }
-        let v: u8 = crate::env_knob_parse("RZSTD_LEAN").unwrap_or(1).min(4);
+        let v: u8 = crate::env_knob_parse("RZSTD_LEAN").unwrap_or(1).min(6);
         LEAN_ARM.store(v + 1, Ordering::Relaxed);
         v
     }
@@ -664,9 +687,23 @@ fn find_dfast_lean4(
 /// after it. A match needs the first `min_match` bytes equal (8 for a long
 /// one, and `min_match <= 8`), so a tag mismatch never hides one: both
 /// variants give lean4's bytes.
+///
+/// `INL` (`RZSTD_LEAN=5`, with `TAGS`) counts match lengths with
+/// `count_fwd` and tests the repeat offset with `try_rep1_fwd`, both inline,
+/// in place of `count_match_fast` and `try_rep1`, whose long-match tails are
+/// calls. With no call left on the match path, LLVM keeps more of the
+/// loop's values in registers on aarch64: the hash multipliers and loop
+/// bounds are no longer rebuilt or reloaded at every position. Same lengths,
+/// so the same bytes.
+///
+/// `OPQ` (`RZSTD_LEAN=6`, with `TAGS` and `INL`) also passes the three hash
+/// multipliers through `black_box` once per block. LLVM otherwise treats
+/// them as constants and rebuilds two of them (six `mov`/`movk` on aarch64)
+/// at every position rather than keep them in registers; as opaque values
+/// they are held or reloaded (one `ldp`). Same products, so the same bytes.
 #[inline(never)]
 #[allow(unsafe_code)]
-fn find_dfast_lean4_fresh<const TAGS: bool>(
+fn find_dfast_lean4_fresh<const TAGS: bool, const INL: bool, const OPQ: bool>(
     src: &[u8],
     block_start: usize,
     block_end: usize,
@@ -742,10 +779,41 @@ fn find_dfast_lean4_fresh<const TAGS: bool>(
         true
     };
     let ld32 = |i: usize| -> u32 { load_u64le(src, i) as u32 };
+    // `dfast_hash_pair`'s three hashes, from multipliers LLVM cannot fold
+    // when `OPQ`. The `OPQ` branch restates its body, so debug builds check
+    // that the two agree at every position.
+    const LONG_PRIME: u64 = 0xCF1B_BCDC_B7A5_6463;
+    let (p4, pt, pl) = if OPQ {
+        core::hint::black_box((HASH4_PRIME, FAST_HASH_PRIME64, LONG_PRIME))
+    } else {
+        (HASH4_PRIME, FAST_HASH_PRIME64, LONG_PRIME)
+    };
+    let hp = |pos: usize| -> (usize, u8, usize) {
+        if OPQ {
+            let v = load_u64le(src, pos);
+            let hv4 = (v as u32).wrapping_mul(p4);
+            let tv = (v & smask).wrapping_mul(pt);
+            debug_assert!(dlong_shift < 64);
+            let h8 = (v.wrapping_mul(pl) >> dlong_shift) as usize;
+            let r = ((hv4 >> dtag_shift) as usize, (tv >> 56) as u8, h8);
+            debug_assert_eq!(r, dfast_hash_pair(src, pos, dtag_shift, smask, dlong_shift));
+            r
+        } else {
+            dfast_hash_pair(src, pos, dtag_shift, smask, dlong_shift)
+        }
+    };
+    // The common length of `src[m..]` and `src[at..]`, at most `block_end - at`.
+    let cm = |m: usize, at: usize| -> usize {
+        if INL {
+            count_fwd(src, m, at, block_end)
+        } else {
+            count_match_fast(src, m, at, block_end)
+        }
+    };
     while ip <= ilimit {
         // Every load and test first, without branches; one branch on "any hit".
         let cur = load_u64le(src, ip);
-        let (h4, g4, h8) = dfast_hash_pair(src, ip, dtag_shift, smask, dlong_shift);
+        let (h4, g4, h8) = hp(ip);
         let (c4, t4) = unslot(get!(hs, h4), g4);
         let (c8, t8) = unslot(get!(hl, h8), g4);
         put!(hs, h4, slot(ip, g4));
@@ -780,7 +848,12 @@ fn find_dfast_lean4_fresh<const TAGS: bool>(
             (hit8, hit4)
         };
         if rhit {
-            if let Some(ml) = try_rep1(src, ip, rep1, lowest, block_end, ilimit) {
+            let r = if INL {
+                try_rep1_fwd(src, ip, rep1, lowest, block_end, ilimit)
+            } else {
+                try_rep1(src, ip, rep1, lowest, block_end, ilimit)
+            };
+            if let Some(ml) = r {
                 rep_hits += 1;
                 let mstart = ip + 1;
                 push_literals(&mut lits, src, anchor, mstart, lp_w);
@@ -797,12 +870,12 @@ fn find_dfast_lean4_fresh<const TAGS: bool>(
         let (mut best_ip, mut best_m, mut best_ml) = (ip, 0usize, 0usize);
         if hit8 {
             best_m = m8;
-            best_ml = 8 + count_match_fast(src, best_m + 8, ip + 8, block_end);
+            best_ml = 8 + cm(best_m + 8, ip + 8);
         } else if hit4 {
             best_m = m4;
-            best_ml = sk + count_match_fast(src, best_m + sk, ip + sk, block_end);
+            best_ml = sk + cm(best_m + sk, ip + sk);
             if ip < ilimit {
-                let (_, g1, h8b) = dfast_hash_pair(src, ip + 1, dtag_shift, smask, dlong_shift);
+                let (_, g1, h8b) = hp(ip + 1);
                 let (c8b, t8b) = unslot(get!(hl, h8b), g1);
                 put!(hl, h8b, slot(ip + 1, g1));
                 if t8b
@@ -810,7 +883,7 @@ fn find_dfast_lean4_fresh<const TAGS: bool>(
                     && near(ip + 1, c8b)
                     && load_u64le(src, c8b - 1) == load_u64le(src, ip + 1)
                 {
-                    let ml8 = 8 + count_match_fast(src, c8b - 1 + 8, ip + 1 + 8, block_end);
+                    let ml8 = 8 + cm(c8b - 1 + 8, ip + 1 + 8);
                     if ml8 > best_ml {
                         best_ip = ip + 1;
                         best_m = c8b - 1;
@@ -837,11 +910,11 @@ fn find_dfast_lean4_fresh<const TAGS: bool>(
             // The shipped fill: short at found_ip + 2, long at ip + 2.
             let (sa, la) = (found_ip + 2, ip + 2);
             if sa <= ilimit {
-                let (h, t, _) = dfast_hash_pair(src, sa, dtag_shift, smask, dlong_shift);
+                let (h, t, _) = hp(sa);
                 put!(hs, h, slot(sa, t));
             }
             if la <= ilimit {
-                let (_, t, h) = dfast_hash_pair(src, la, dtag_shift, smask, dlong_shift);
+                let (_, t, h) = hp(la);
                 put!(hl, h, slot(la, t));
             }
             ip = end;
@@ -854,6 +927,66 @@ fn find_dfast_lean4_fresh<const TAGS: bool>(
         tables, src, &seqs, &mut lits, anchor, block_end, rep_hits, 0, 0, false, 0, 0, 0, 0, 0, 0,
     );
     (seqs, lits)
+}
+
+/// EXPERIMENT (`RZSTD_LEAN=5` and 6): `count_match_fast` without the call: the
+/// length of the common prefix of `src[m..]` and `src[ip..]`, at most
+/// `limit - ip`, eight bytes at a time and then byte by byte. Same result.
+#[inline(always)]
+fn count_fwd(src: &[u8], m: usize, ip: usize, limit: usize) -> usize {
+    debug_assert!(limit <= src.len() && m <= ip);
+    let mut n = 0usize;
+    while ip + n + 8 <= limit {
+        let x = load_u64le(src, m + n) ^ load_u64le(src, ip + n);
+        if x != 0 {
+            return n + (x.trailing_zeros() as usize >> 3);
+        }
+        n += 8;
+    }
+    while ip + n < limit && src[m + n] == src[ip + n] {
+        n += 1;
+    }
+    n
+}
+
+/// EXPERIMENT (`RZSTD_LEAN=5` and 6): `try_rep1` (and `rep1_len_w`) with
+/// `count_fwd` for the tail. Same result.
+#[inline(always)]
+fn try_rep1_fwd(
+    src: &[u8],
+    ip: usize,
+    rep1: usize,
+    lowest: usize,
+    block_end: usize,
+    ilimit: usize,
+) -> Option<usize> {
+    let at = ip + 1;
+    if rep1 == 0 || ip > ilimit || at < rep1 {
+        return None;
+    }
+    let back = at - rep1;
+    if back < lowest {
+        return None;
+    }
+    // As in `try_rep1`: the caller's `ilimit` is `block_end - 8`, so the
+    // width test is `at + 8 <= block_end`.
+    debug_assert!(at + 4 <= block_end && back < at);
+    debug_assert_eq!(ip < ilimit, at + 8 <= block_end);
+    if ip < ilimit {
+        let x = load_u64le(src, back) ^ load_u64le(src, at);
+        if x as u32 != 0 {
+            return None;
+        }
+        return Some(if x != 0 {
+            (x.trailing_zeros() as usize) >> 3
+        } else {
+            8 + count_fwd(src, back + 8, at + 8, block_end)
+        });
+    }
+    if crate::simd::load_u32_le(src, back) != crate::simd::load_u32_le(src, at) {
+        return None;
+    }
+    Some(4 + count_fwd(src, back + 4, at + 4, block_end))
 }
 
 /// GATE 4/5 EXTENDED TO L3 -- the DEFAULT level's finder.
